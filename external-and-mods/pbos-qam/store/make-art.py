@@ -28,6 +28,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # under DuckStation's license; BigPEmu is closed freeware that may not be
 # redistributed without its terms, and its icon is 128 px.
 NAME_ONLY = {"duckstation": (120, 70, 20), "bigpemu": (120, 24, 30)}
+# Apps whose Steam artwork is their own, copied into art/ as made (never redrawn here).
+OWN_ART = {"jinx"}
 # Logos to recolor for a dark background.
 RECOLOR = {"retroarch": (255, 255, 255)}
 # Square logos with their own background get rounded corners.
@@ -189,6 +191,9 @@ def main():
     for app in apps:
         i = app["id"]
         if a.ids and i not in a.ids:
+            continue
+        if i in OWN_ART:
+            print("own art, kept", i)
             continue
         logo = None
         if i not in NAME_ONLY:

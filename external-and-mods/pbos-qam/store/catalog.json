@@ -137,6 +137,20 @@
       "note": "Nightly builds. Needs keys and firmware dumped from your own Switch."
     },
     {
+      "id": "jinx",
+      "name": "JiNX",
+      "summary": "Nintendo Switch",
+      "category": "emulators",
+      "icon": "https://raw.githubusercontent.com/jinxemu/JiNX/main/dist/app-art/icon.png",
+      "install": {
+        "type": "appimage",
+        "releases": "https://api.github.com/repos/jinxemu/JiNX/releases?per_page=20",
+        "asset": "^JiNX-v[0-9.]+-arm64\\.AppImage$",
+        "filename": "JiNX.AppImage"
+      },
+      "note": "Adds your Switch games to Steam with their own art. Needs keys and firmware dumped from your own Switch."
+    },
+    {
       "id": "cemu",
       "name": "Cemu",
       "summary": "Wii U",

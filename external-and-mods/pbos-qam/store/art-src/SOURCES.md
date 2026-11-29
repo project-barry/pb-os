@@ -18,6 +18,7 @@ the license given is the project's.
 | melonDS | melonds.svg | https://raw.githubusercontent.com/melonDS-emu/melonDS/master/res/melon.svg | project: GPL-3.0 (icon by limittox) |
 | Azahar | azahar.svg | https://raw.githubusercontent.com/azahar-emu/azahar/master/dist/azahar.svg | CC BY 4.0, "Azahar Emu Logo (c) 2024 by angyartanddraw and PabloMK7" |
 | Eden | eden.svg | https://git.eden-emu.dev/eden-emu/eden/raw/branch/master/dist/dev.eden_emu.eden.svg | GPL-3.0-or-later (the file's entry in .reuse/dep5) |
+| JiNX | (none: the art in `../art/jinx/` is JiNX's own, from `dist/app-art/` of https://github.com/jinxemu/JiNX) | https://raw.githubusercontent.com/jinxemu/JiNX/main/dist/app-art/ | GPL-3.0-or-later |
 | Cemu | cemu.png | the 1024 px image in https://raw.githubusercontent.com/cemu-project/Cemu/main/src/resource/cemu.icns | project: MPL-2.0 |
 | xemu | xemu.svg | https://raw.githubusercontent.com/xemu-project/xemu/master/ui/icons/xemu.svg | project: GPL-2.0-only |
 | Flycast | flycast.png | https://raw.githubusercontent.com/flyinghead/flycast/master/shell/apple/emulator-osx/emulator-osx/Images.xcassets/AppIcon.appiconset/Icon-1024.png | project: GPL-2.0 |
