@@ -22,6 +22,9 @@ def check(cond, what):
         print("FAILED:", what)
 
 
+SEEN = []  # every call the fake daemon got: (method, args)
+
+
 def serve(path, script):
     """Answers store calls in order: script = [(method, ok, value)]."""
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -40,6 +43,7 @@ def serve(path, script):
                 buf += chunk
             line, buf = buf.split(b"\n", 1)
             msg = json.loads(line)
+            SEEN.append((msg["m"], msg.get("a")))
             method, ok, value = steps.pop(0)
             if msg["s"] != "store" or msg["m"] != method:
                 conn.sendall((json.dumps({"id": msg["id"], "ok": False, "error": "unexpected " + msg["m"]}) + "\n").encode())
@@ -51,22 +55,27 @@ def serve(path, script):
     return srv, t
 
 
-def helper(path, arg):
+def helper(path, *args):
     env = dict(os.environ, PBOS_QAM_LINK_SOCKET=path)
-    r = subprocess.run([sys.executable, "-I", HELPER, arg], capture_output=True, text=True, env=env, timeout=60)
+    r = subprocess.run([sys.executable, "-I", HELPER, *args], capture_output=True, text=True, env=env, timeout=60)
     return r.returncode, [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
 
 
 with tempfile.TemporaryDirectory() as d:
-    def run(name, script, arg):
+    def run(name, script, *args):
         path = os.path.join(d, name + ".sock")
+        SEEN.clear()
         srv, t = serve(path, script)
-        out = helper(path, arg)
+        out = helper(path, *args)
         srv.close()
         return out
 
     code, out = run("status", [("companion_status", True, {"installed": False, "available": True, "job": None})], "status")
-    check(code == 0 and out == [{"installed": False, "available": True}], "status available: %r" % out)
+    check(code == 0 and len(out) == 1 and out[0]["available"] and not out[0]["installed"]
+          and "program" in out[0].get("consent", ""), "status available, with the consent sentence: %r" % out)
+
+    code, out = run("installed", [("companion_status", True, {"installed": True, "available": True, "job": None})], "status")
+    check(code == 0 and out == [{"installed": True, "available": True}], "status installed, no sentence: %r" % out)
 
     code, out = helper(os.path.join(d, "none.sock"), "status")
     check(code == 0 and out == [{"installed": False, "available": False}], "status without daemon: %r" % out)
@@ -77,6 +86,16 @@ with tempfile.TemporaryDirectory() as d:
                            ("companion_status", True, {"installed": True, "job": {"phase": "done"}})], "install")
     check(code == 0 and out[-1]["done"] and out[-1]["ok"], "install done: %r" % out)
     check({"progress": 0.5, "text": "Downloading"} in out, "install progress: %r" % out)
+    check(SEEN[0] == ("install_companion", [False]), "install without --consent asks without the OK: %r" % SEEN)
+
+    code, out = run("ok2", [("install_companion", True, True),
+                            ("companion_status", True, {"installed": True, "job": {"phase": "done"}})],
+                    "install", "--consent")
+    check(code == 0 and out[-1]["ok"], "install --consent done: %r" % out)
+    check(SEEN[0] == ("install_companion", [True]), "install --consent passes the OK: %r" % SEEN)
+
+    code, out = helper(os.path.join(d, "none.sock"), "install", "--yes")
+    check(code == 2 and out == [], "unknown install option refused: %r" % out)
 
     code, out = run("consent", [("install_companion", True, True),
                                 ("companion_status", True, {"job": {"phase": "error", "error": "x", "needsConsent": True}})],

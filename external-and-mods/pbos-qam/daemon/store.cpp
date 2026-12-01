@@ -410,7 +410,7 @@ public:
         if (m == "remove_user_app") return remove_user_app(a.at(0).str());
         // JiNX's offer (/usr/share/JiNX/companion-store, through the link socket)
         if (m == "companion_status") return companion_status();
-        if (m == "install_companion") return install_companion();
+        if (m == "install_companion") return install_companion(arg(a, 0, false).truthy());
         throw CallError("store has no method " + m);
     }
 
@@ -628,8 +628,9 @@ private:
     // ------------------------------------------------------ JiNX Companion ---
     // JiNX's offer: whether JiNX Companion is installed and listed, and the
     // App Store's own install job for it (the same one its Install button
-    // starts, without the user's consent to a service: that stays the App
-    // Store's to ask). An unreleased entry is "available" only after the
+    // starts). The consent to its service comes only from the user: JiNX
+    // shows the helper's sentence in its offer and passes the OK when the
+    // user taps Install there. An unreleased entry is "available" only after the
     // releases were looked up; the first status starts that lookup.
     Value companion_status() {
         const auto list = apps();
@@ -653,7 +654,7 @@ private:
         return barry::companion_status(app, installed, released, job);
     }
 
-    Value install_companion() {
+    Value install_companion(bool consent) {
         const auto list = apps();
         const Value* app = barry::find_barry_app(list, barry::COMPANION_BARRY_ID);
         if (!app) throw CallError("JiNX Companion is not in the App Store");
@@ -663,7 +664,7 @@ private:
             released = released_;
         }
         if (!barry::listed(*app, released)) throw CallError("JiNX Companion has no release yet");
-        return start_job((*app)["id"].str(), "install");
+        return start_job((*app)["id"].str(), "install", consent);
     }
 
     // The releases lookup of the updates, once at a time, off the caller's thread.

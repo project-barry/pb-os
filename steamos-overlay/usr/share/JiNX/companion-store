@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """JiNX's companion store helper on PB-OS (the contract: JiNX's docs/companion-store.md).
 
-  companion-store status    {"installed": bool, "available": bool}, exit 0
-  companion-store install   the App Store's own install of JiNX Companion; progress lines, then
+  companion-store status    {"installed": bool, "available": bool[, "consent": "..."]}, exit 0
+  companion-store install [--consent]
+                            the App Store's own install of JiNX Companion; progress lines, then
                             {"done": true, "ok": bool, "message": "..."}
 
 It talks to pbos-qamd over its link socket (store.companion_status / store.install_companion):
 the same install job the App Store's Install button starts, so the App Store shows it and its
 consent rules apply. No daemon, no catalog entry, or no release yet: not available.
+JiNX Companion comes with a service (a program of its own): status gives the sentence the App
+Store asks with, JiNX shows it in its offer, and --consent means the user saw it and tapped
+Install. Without --consent an install that needs the OK ends with a pointer to the App Store.
 """
 import json
 import os
@@ -20,6 +24,10 @@ ACTIVE = {"queued", "resolving", "downloading", "installing", "checking"}
 PHASE_TEXT = {"queued": "Waiting in the App Store", "resolving": "Looking up the release",
               "downloading": "Downloading", "installing": "Installing", "checking": "Checking"}
 TIMEOUT_S = 15 * 60
+# The App Store's own question for a Barry app with a service (pbos-qam sections/store.js).
+CONSENT = ("JiNX Companion comes with a program that runs on this device while the app is open, "
+           "with the same access to your files and network as you. Install it only if you trust "
+           "where it came from.")
 
 
 class Link:
@@ -56,7 +64,10 @@ def emit(obj):
 def status():
     try:
         v = Link().call("companion_status")
-        emit({"installed": bool(v.get("installed")), "available": bool(v.get("available"))})
+        out = {"installed": bool(v.get("installed")), "available": bool(v.get("available"))}
+        if out["available"] and not out["installed"]:
+            out["consent"] = CONSENT
+        emit(out)
     except Exception:
         emit({"installed": False, "available": False})
     return 0
@@ -79,11 +90,11 @@ def result(job):
     return {"done": True, "ok": False, "message": "The install did not finish: %s" % error}
 
 
-def install():
+def install(consent):
     try:
         link = Link()
         try:
-            link.call("install_companion")
+            link.call("install_companion", [consent])
         except RuntimeError as e:
             if "Already in progress" not in str(e):
                 emit({"done": True, "ok": False, "message": "The App Store cannot install JiNX Companion now: %s" % e})
@@ -111,9 +122,9 @@ def install():
 def main(argv):
     if len(argv) == 2 and argv[1] == "status":
         return status()
-    if len(argv) == 2 and argv[1] == "install":
-        return install()
-    sys.stderr.write("usage: companion-store status|install\n")
+    if len(argv) in (2, 3) and argv[1] == "install" and argv[2:] in ([], ["--consent"]):
+        return install(argv[2:] == ["--consent"])
+    sys.stderr.write("usage: companion-store status | install [--consent]\n")
     return 2
 
 
