@@ -342,6 +342,117 @@
       },
       "desktopOnly": true,
       "note": "Use it in Desktop Mode."
+    },
+    {
+      "id": "barry-dice",
+      "name": "Dice",
+      "summary": "Roll up to six dice with a tap",
+      "category": "barry",
+      "icon": "https://raw.githubusercontent.com/project-barry/barry-launcher-apps/v1.2.0/apps/dice/icon-symbolic.svg",
+      "install": {
+        "type": "barry",
+        "barryId": "io.github.project-barry.dice",
+        "repo": "project-barry/barry-launcher-apps",
+        "asset": "^dice\\.zip$",
+        "manifest": "apps/dice/barry-app.json",
+        "tags": "^v[0-9]"
+      }
+    },
+    {
+      "id": "barry-oni-companion",
+      "name": "ONI Companion",
+      "summary": "Oxygen Not Included: look-ups, calculators and your live colony",
+      "category": "barry",
+      "icon": "https://raw.githubusercontent.com/project-barry/oni-companion/v0.2.0/clients/barry/icon-symbolic.svg",
+      "install": {
+        "type": "barry",
+        "barryId": "io.github.project-barry.oni-companion",
+        "repo": "project-barry/oni-companion",
+        "asset": "^oni-companion-[0-9.]+\\.zip$",
+        "manifest": "clients/barry/barry-app.json"
+      },
+      "note": "Not affiliated with Klei Entertainment."
+    },
+    {
+      "id": "barry-pipboy",
+      "name": "Pip-Boy",
+      "summary": "Fallout 4's Pip-Boy on the bottom screen",
+      "category": "barry",
+      "icon": "https://raw.githubusercontent.com/project-barry/PyPipboyApp/v1.4.0/barry/icon-symbolic.svg",
+      "install": {
+        "type": "barry",
+        "barryId": "io.github.project-barry.pipboy",
+        "repo": "project-barry/PyPipboyApp",
+        "asset": "^pipboy-[0-9][0-9A-Za-z.+-]*\\.zip$",
+        "manifest": "barry/barry-app.json",
+        "tags": "^v[0-9]"
+      },
+      "note": "Turn on the Pip-Boy app in the game's settings. Ported from PyPipboyApp and PyPipboy by matzman666 and contributors."
+    },
+    {
+      "id": "barry-stardew",
+      "name": "Stardew Dual Screen",
+      "summary": "Stardew Valley's companion screen, live from your game",
+      "category": "barry",
+      "icon": "https://raw.githubusercontent.com/project-barry/stardew-dual-screen/v1.1.0/app/icon-symbolic.svg",
+      "install": {
+        "type": "barry",
+        "barryId": "io.github.project-barry.stardew",
+        "repo": "project-barry/stardew-dual-screen",
+        "asset": "^stardew-[0-9][0-9A-Za-z.+-]*\\.zip$",
+        "manifest": "app/barry-app.json",
+        "tags": "^v[0-9]"
+      },
+      "note": "Needs SMAPI and Profmags' Stardew Valley Dual Screen Mod in the game (github.com/JoeCorrell/AYN-Thor-Dualscreen-Mods; JoeCorrell / WEMU)."
+    },
+    {
+      "id": "barry-whatsapp",
+      "name": "WhatsApp",
+      "summary": "WhatsApp Web on the bottom screen",
+      "category": "barry",
+      "icon": "https://raw.githubusercontent.com/project-barry/barry-launcher-apps/v1.2.0/apps/whatsapp/icon-symbolic.svg",
+      "install": {
+        "type": "barry",
+        "barryId": "io.github.project-barry.whatsapp",
+        "repo": "project-barry/barry-launcher-apps",
+        "asset": "^whatsapp\\.zip$",
+        "manifest": "apps/whatsapp/barry-app.json",
+        "tags": "^v[0-9]"
+      },
+      "note": "A web app: WhatsApp Web in a Firefox window of its own. Not made by WhatsApp or Meta."
+    },
+    {
+      "id": "barry-dino",
+      "name": "Dino",
+      "summary": "An endless runner: tap to jump",
+      "category": "barry",
+      "icon": "https://raw.githubusercontent.com/project-barry/barry-launcher-apps/v1.2.0/apps/dino/icon.svg",
+      "install": {
+        "type": "barry",
+        "barryId": "io.github.project-barry.dino",
+        "repo": "project-barry/barry-launcher-apps",
+        "asset": "^dino\\.zip$",
+        "manifest": "apps/dino/barry-app.json",
+        "tags": "^v[0-9]"
+      },
+      "note": "Comes with Barry Launcher: here to put it back after removing it. A newer version comes with PB-OS updates."
+    },
+    {
+      "id": "barry-jinx-companion",
+      "name": "JiNX Companion",
+      "summary": "Map, inventory and recipes on the second screen in JiNX",
+      "category": "barry",
+      "icon": "https://raw.githubusercontent.com/jinxemu/JiNX-Companion/main/app/icon-symbolic.svg",
+      "install": {
+        "type": "barry",
+        "barryId": "io.github.jinxemu.companion",
+        "repo": "jinxemu/JiNX-Companion",
+        "asset": "^JiNX-Companion-[0-9.]+\\.zip$",
+        "manifest": "app/barry-app.json",
+        "tags": "^v[0-9]"
+      },
+      "hideUntilRelease": true,
+      "note": "Map, inventory and recipes on the second screen for Breath of the Wild, Tears of the Kingdom and Mario Kart 8 Deluxe in JiNX."
     }
   ]
 }

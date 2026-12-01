@@ -35,6 +35,21 @@ the license given is the project's.
 | Steam ROM Manager | steam-rom-manager.svg | https://raw.githubusercontent.com/SteamGridDB/steam-rom-manager/master/src/assets/icons/steam-rom-manager.svg | project: GPL-3.0 |
 | Flatseal | flatseal.svg | https://raw.githubusercontent.com/tchx84/Flatseal/master/data/icons/com.github.tchx84.Flatseal.svg | project: GPL-3.0 |
 
+Barry apps (the "Barry apps" category) are not Steam apps and get no Steam
+artwork: the App Store shows each one's own icon (`icon-symbolic.svg`, the
+one-color icon Barry Launcher tints with its theme) from its repository at
+its release tag, linked from `../catalog.json`, nothing copied here:
+
+| App | Icon | License |
+|---|---|---|
+| Dice | https://raw.githubusercontent.com/project-barry/barry-launcher-apps/v1.2.0/apps/dice/icon-symbolic.svg | project: MIT |
+| Dino | https://raw.githubusercontent.com/project-barry/barry-launcher-apps/v1.2.0/apps/dino/icon.svg (its icon at that release) | project: MIT |
+| ONI Companion | https://raw.githubusercontent.com/project-barry/oni-companion/v0.2.0/clients/barry/icon-symbolic.svg | project: MIT |
+| Pip-Boy | https://raw.githubusercontent.com/project-barry/PyPipboyApp/v1.4.0/barry/icon-symbolic.svg | project: GPL-3.0 |
+| Stardew Dual Screen | https://raw.githubusercontent.com/project-barry/stardew-dual-screen/v1.1.0/app/icon-symbolic.svg | project: MIT |
+| WhatsApp | https://raw.githubusercontent.com/project-barry/barry-launcher-apps/v1.2.0/apps/whatsapp/icon-symbolic.svg | project: MIT |
+| JiNX Companion | https://raw.githubusercontent.com/jinxemu/JiNX-Companion/main/app/icon-symbolic.svg (listed only once the project has a release) | the project's |
+
 The artwork places each logo, scaled (RetroArch's recolored white, chiaki-ng's
 corners rounded), on a background made from its colors, with the app's name
 and summary. The artwork made from a logo is under that logo's license;

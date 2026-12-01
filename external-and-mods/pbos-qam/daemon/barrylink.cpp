@@ -30,6 +30,8 @@ const std::string LINK_SOCKET = "/run/pbos-qam/barry.sock";
 const std::map<std::string, std::set<std::string>> LINK_METHODS = {
     {"barry", {"get_state", "set_brightness"}},
     {"tools", {"get_charge_control", "set_charge_control", "get_game_profiles", "set_game_profile"}},
+    // JiNX's companion store helper (/usr/share/JiNX/companion-store): JiNX Companion only
+    {"store", {"companion_status", "install_companion"}},
 };
 constexpr size_t kMaxLine = 64 * 1024;
 constexpr size_t kMaxClients = 8;

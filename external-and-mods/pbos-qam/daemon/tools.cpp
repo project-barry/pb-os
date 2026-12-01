@@ -52,6 +52,8 @@
 #include <regex>
 #include <utility>
 
+#include "findfiles.h"
+#include "places.h"
 #include "section.h"
 #include "util.h"
 
@@ -876,85 +878,13 @@ Value android_state() {
 // (and empties). Kept: a copy goes; not kept: the file itself.
 const std::vector<std::string> APK_EXTS = {"apk", "apkm", "xapk", "apks"};
 
-// Drives of one kind ("sd": the card slot, "usb") as folders: where they are
-// mounted, else mounted here while Import APK is open (SteamOS mounts only
-// ext4 microSD cards; pbos-update mounts the others only while it looks).
-// The disk the system runs from is never listed.
-const std::string APK_MEDIA = "/run/pbos-qam/media";
-std::mutex apk_mount_lock;
-std::vector<std::string> apk_own_mounts;
-
-std::vector<std::string> drive_mounts(const std::string& kind) {
-    RunOpts o;
-    o.timeout = 5;
-    auto r = run({"lsblk", "-J", "-l", "-o", "NAME,PATH,PKNAME,FSTYPE,TRAN,MOUNTPOINTS"}, o);
-    auto parsed = Value::parse(r.out);
-    if (!parsed) return {};
-    std::map<std::string, Value> by_name;
-    for (const auto& d : (*parsed)["blockdevices"].items()) by_name[d["name"].str()] = d;
-    auto top = [&](Value d) {
-        while (by_name.count(d["pkname"].str())) d = by_name[d["pkname"].str()];
-        return d;
-    };
-    std::string system;
-    for (const auto& line : split_lines(rd("/proc/self/mounts"))) {
-        auto a = line.find(' ');
-        if (a == std::string::npos || line.compare(a + 1, 2, "/ ") != 0) continue;
-        std::string dev = basename(line.substr(0, a));
-        if (by_name.count(dev)) system = top(by_name[dev])["name"].str();
-    }
-    const std::map<std::string, std::string> FS = {{"vfat", "vfat"}, {"exfat", "exfat"}, {"ext4", "ext4"}, {"ntfs", "ntfs3"}};
-    std::vector<std::string> out;
-    for (const auto& [name, d] : by_name) {
-        Value disk = top(d);
-        std::string fs = d["fstype"].str();
-        if (!FS.count(fs) || disk["name"].str() == system) continue;
-        bool sd = disk["name"].str().rfind("mmcblk", 0) == 0, usb = disk["tran"].str() == "usb";
-        if (!((kind == "sd" && sd) || (kind == "usb" && usb))) continue;
-        std::string dir;
-        for (const auto& m : d["mountpoints"].items())
-            if (m.is_string() && !m.str().empty()) { dir = m.str(); break; }
-        if (dir.empty()) {
-            dir = APK_MEDIA + "/" + name;
-            makedirs(dir);
-            const User& u = desktop_user();
-            std::string opts = "nosuid,nodev,noexec";
-            if (fs != "ext4") opts += ",uid=" + std::to_string(u.uid) + ",gid=" + std::to_string(u.gid);
-            // Read-only when it can't be written (a locked card): Keep still works.
-            auto m = run({"mount", "-t", FS.at(fs), "-o", opts, d["path"].str(), dir}, o);
-            if (m.code != 0) m = run({"mount", "-t", FS.at(fs), "-o", "ro," + opts, d["path"].str(), dir}, o);
-            if (m.code != 0) {
-                log("tools: import apk: mounting %s failed: %s", d["path"].str().c_str(), trim(m.err + m.out).c_str());
-                ::rmdir(dir.c_str());
-                continue;
-            }
-            std::lock_guard<std::mutex> g(apk_mount_lock);
-            apk_own_mounts.push_back(dir);
-        }
-        out.push_back(dir);
-    }
-    return out;
-}
-
 // Import APK closed: the drives mounted for it go.
 Value apk_close() {
-    std::vector<std::string> mine;
-    {
-        std::lock_guard<std::mutex> g(apk_mount_lock);
-        mine.swap(apk_own_mounts);
-    }
-    for (const auto& dir : mine) {
-        run({"umount", dir});
-        ::rmdir(dir.c_str());
-    }
+    close_places();
     return Value();
 }
 
-std::vector<std::string> apk_roots(const std::string& place) {
-    if (place == "downloads") return {desktop_user().home + "/Downloads"};
-    if (place == "sd" || place == "usb") return drive_mounts(place);
-    return {};
-}
+std::vector<std::string> apk_roots(const std::string& place) { return place_roots(place, "tools: import apk"); }
 
 bool apk_name(const std::string& name) {
     auto dot = name.find_last_of('.');
@@ -962,46 +892,13 @@ bool apk_name(const std::string& name) {
            std::find(APK_EXTS.begin(), APK_EXTS.end(), lower(name.substr(dot + 1))) != APK_EXTS.end();
 }
 
-// Every APK under dir, a few folders deep (a whole card is not walked).
-void find_apks(const std::string& root, const std::string& dir, int depth, Value& out) {
-    for (const auto& name : listdir(dir)) {
-        if (out.size() >= 500) return;
-        if (name.empty() || name[0] == '.') continue;
-        std::string path = join(dir, name);
-        if (is_link(path)) continue;
-        if (is_dir(path)) {
-            if (depth < 4) find_apks(root, path, depth + 1, out);
-            continue;
-        }
-        if (!is_file(path) || !apk_name(name)) continue;
-        struct stat st {};
-        if (::stat(path.c_str(), &st) != 0) continue;
-        Value f = Value::object();
-        f["path"] = path;
-        f["name"] = name;
-        f["folder"] = dir == root ? "" : dir.substr(root.size() + 1);
-        f["size"] = static_cast<long long>(st.st_size);
-        out.push(f);
-    }
-}
+Value apk_places() { return place_list("tools: import apk"); }
 
-Value apk_places() {
-    Value out = Value::array();
-    for (const auto& [id, label] : std::vector<std::pair<std::string, std::string>>{
-             {"downloads", "Downloads"}, {"sd", "SD card"}, {"usb", "USB drive"}}) {
-        Value p = Value::object();
-        p["id"] = id;
-        p["label"] = label;
-        p["present"] = id == "downloads" ? is_dir(apk_roots(id)[0]) : !drive_mounts(id).empty();
-        out.push(p);
-    }
-    return out;
-}
-
+// Every APK in the place, a few folders deep (a whole card is not walked).
 Value list_apks(const std::string& place) {
     Value files = Value::array();
     for (const auto& r : apk_roots(place))
-        if (is_dir(r)) find_apks(r, r, 0, files);
+        if (is_dir(r)) find_files(r, apk_name, files);
     return files;
 }
 

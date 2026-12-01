@@ -7,6 +7,7 @@
 #   /usr/share/pbos-qam/sections/*.js   each section's frontend
 #   /usr/share/pbos-qam/store/catalog.json  the App Store's apps
 #   /usr/share/pbos-qam/store/art/ID/       their Steam artwork
+#   /usr/share/JiNX/companion-store         JiNX's companion store helper
 # Usage: install-pbos-qam.sh <rootfs>
 set -euo pipefail
 
@@ -35,6 +36,9 @@ for d in "$SRC"/store/art/*/; do
     install -D -m 0644 "$f" "$R/usr/share/pbos-qam/store/art/$(basename "$d")/$(basename "$f")"
   done
 done
+# JiNX's companion store helper (JiNX's docs/companion-store.md): JiNX Companion's
+# status and its App Store install, for JiNX's offer on two-screen handhelds.
+install -D -m 0755 "$OVL/usr/share/JiNX/companion-store" "$R/usr/share/JiNX/companion-store"
 install -m 0644 "$OVL/usr/lib/systemd/system/pbos-qamd.service" \
   "$R/usr/lib/systemd/system/pbos-qamd.service"
 mkdir -p "$R/usr/lib/systemd/system/multi-user.target.wants"

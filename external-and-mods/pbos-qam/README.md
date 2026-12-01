@@ -42,7 +42,7 @@ the user's own plugins, but PB-OS's settings no longer depend on it.
 | `daemon/report.cpp`, `sections/report.js` | `~/Desktop/PB-OS Reports/` | System > Report a Problem: the user picks what went wrong (sound, sleep, controls, screen, Wi-Fi, something else) and saves a report there and then, from Game Mode. `/usr/bin/pbos-report AREA` (run as root, read-only) writes the version, this boot's sleep and wake times, warnings, and that part's state and logs; the file is written as the user. A line in the journal marks the moment. Nothing is sent anywhere. |
 | `daemon/files.cpp` | | Folder listings for the tab's file picker (home and removable drives only). |
 | `daemon/heroart.cpp` | `/run/pbos-qam/steam-game.json` | AYN Thor: the game selected in Steam and its hero and logo images (the user's own art, Steam's, or SteamGridDB's with the user's own API key), for the bottom screen while Barry Launcher is closed. |
-| `daemon/barrylink.cpp` | `/run/pbos-qam/barry.sock` | AYN Thor: Barry Launcher's quick settings page calls a few methods here (brightness, charging, game profiles). Only the desktop user and root are answered. |
+| `daemon/barrylink.cpp` | `/run/pbos-qam/barry.sock` | AYN Thor: Barry Launcher's quick settings page calls a few methods here (brightness, charging, game profiles). JiNX's companion store helper (`/usr/share/JiNX/companion-store`) asks JiNX Companion's status and starts its App Store install here (`store.companion_status`, `store.install_companion`). Only the desktop user and root are answered. |
 | `frontend/` | `/usr/share/pbos-qam/pbos-qam.js` | The loader: the tab, the list, toasts, the file picker and the check. Bundles @decky/ui. `frontend/build.sh` builds `dist/pbos-qam.js` on the build Mac, and the result is committed. |
 | `sections/*.js` | `/usr/share/pbos-qam/sections/` | Each section's pages: the Decky plugins' tab components, unchanged. |
 | `../../steamos-overlay/usr/lib/systemd/system/pbos-qamd.service` | | Runs it, as root, on every device. |
@@ -63,6 +63,61 @@ PB-OS ships no emulators. The App Store lists some (and a few apps) in
   expression) in a GitHub or GitLab releases feed (`releases`), into
   `~/Applications` as `filename`, with a desktop entry for Desktop Mode. A
   prerelease only when the project publishes nothing else.
+- `barry` (the "Barry apps" category): a Barry Launcher app Project Barry
+  makes outside the image, from its GitHub releases (`repo`, `asset`,
+  `manifest`, `tags` mean what they mean in Barry Launcher's
+  `app-updates.json`; `barryId` is the app's id). Downloaded as the user,
+  checked by Barry Launcher's library (`barry_apps.check`), installed with
+  `barry-app install` and removed with `barry-app remove` (with what the
+  app saved, as Barry Launcher removes apps), both as the user. Installed
+  means `~/.local/share/barry_launcher/apps/<barryId>/barry-app.json`; an
+  update is offered when the release's manifest (at its tag) has a newer
+  version. No Steam shortcut or artwork. Listed only where Barry Launcher
+  is installed. An app with a service installs only after the user agreed
+  (the job fails with `needsConsent` and the frontend asks, as the Barry
+  section does). Logic in `daemon/storebarry.cpp`, tested by `tests/run.sh`.
+
+Barry apps also lists apps the user adds (Barry apps → Add a source),
+labeled "Added by you · not checked by PB-OS" (`daemon/storesources.cpp`):
+
+- One app by URL: a GitHub repository (`https://github.com/OWNER/REPO`,
+  anything after it ignored; feed `api.github.com/repos/OWNER/REPO/releases`),
+  a GitLab project (`gitlab.com` or a `gitlab.*` host; up to `/-/`; feed
+  `/api/v4/projects/<encoded path>/releases`), any other host as Forgejo or
+  Gitea (Codeberg; `https://HOST/OWNER/REPO`, feed `/api/v1/repos/...`), or
+  an https link to a `.zip`, `.tar`, `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`,
+  `.tar.bz2` or `.tbz2` file (a fixed download, never updated). Only https;
+  no IP addresses, user names or single-label hosts.
+- A source list: a `.csv` file in Downloads, on the SD card or on a USB
+  drive (Import APK's places, `daemon/places.cpp`; drives SteamOS has not
+  mounted are mounted under `/run/pbos-qam/media` while the list is open),
+  up to four folders deep, hidden folders and links skipped, at most 500
+  files, each at most 1 MiB. UTF-8, one app per line, `url[,name][,asset]`
+  (asset: a regular expression for the release file), an optional header
+  row `url,name,asset`, blank lines and lines starting with `#` skipped,
+  RFC 4180 quoting; at most 200 apps. The list shows each file's quick check
+  (accepted links, lines skipped; none: "No app links found", not
+  selectable) and, before anything is downloaded, the skipped lines and why.
+
+Each app is proven before it is added, in a job ("Checking"): the newest
+release (no draft or prerelease); its file: the one matching asset, else
+its only archive, else the first of its archives (up to 5) that is a Barry
+app; downloaded as the user and checked with `barry_apps.check` (what
+`barry-app check` runs). Each line is added (name, version, id) or not,
+with the reason: no release, no archive in the release, no file matching
+the asset pattern, the release list can't be read, download failed, not a
+Barry app (no valid barry-app.json), invalid package (the check's
+message), needs a newer PB-OS (minApi N), already in the official list,
+already added. Nothing is written for a line that fails.
+
+What was added is kept in `~/.config/pb-os/store-sources.json` (written
+as the user; local only): each source (`url` or list `file`, when added)
+and its apps (feed and asset or direct link, barry id, name, version,
+icon as a data URL, whether it has a service, the release tag and file
+installed). An app the catalog has is listed once, from the catalog. An
+update is offered when the feed's newest release is not the one
+installed; direct downloads get none. Removing an app from the sources,
+or a whole source, never uninstalls anything.
 
 After an install, the frontend adds the app to Steam's library
 (`SteamClient.Apps.AddShortcut`); apps marked `desktopOnly` get no shortcut.
@@ -79,7 +134,7 @@ config) is written by a program run as the user (`setpriv`), never by the
 root daemon itself. An app already installed some other way (EmuDeck's
 Flatpaks in the user's installation, an AppImage of the same name the App
 Store didn't put there) shows as installed and is never updated or removed
-here. Updates are looked up when the page opens, at most hourly.
+here. Updates are looked up each time the App Store opens (at most every two minutes), and at most hourly otherwise.
 
 Only entries with an aarch64 build belong in the catalog. The DS and 3DS
 emulators are Flathub's stock melonDS and Azahar: on the AYN Thor, gamescope

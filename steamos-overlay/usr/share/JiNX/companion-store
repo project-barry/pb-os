@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""JiNX's companion store helper on PB-OS (the contract: JiNX's docs/companion-store.md).
+
+  companion-store status    {"installed": bool, "available": bool}, exit 0
+  companion-store install   the App Store's own install of JiNX Companion; progress lines, then
+                            {"done": true, "ok": bool, "message": "..."}
+
+It talks to pbos-qamd over its link socket (store.companion_status / store.install_companion):
+the same install job the App Store's Install button starts, so the App Store shows it and its
+consent rules apply. No daemon, no catalog entry, or no release yet: not available.
+"""
+import json
+import os
+import socket
+import sys
+import time
+
+SOCKET = os.environ.get("PBOS_QAM_LINK_SOCKET", "/run/pbos-qam/barry.sock")  # the variable: tests only
+ACTIVE = {"queued", "resolving", "downloading", "installing", "checking"}
+PHASE_TEXT = {"queued": "Waiting in the App Store", "resolving": "Looking up the release",
+              "downloading": "Downloading", "installing": "Installing", "checking": "Checking"}
+TIMEOUT_S = 15 * 60
+
+
+class Link:
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(30)
+        self.sock.connect(SOCKET)
+        self.buf = b""
+        self.next_id = 1
+
+    def call(self, method, args=None):
+        rid = self.next_id
+        self.next_id += 1
+        self.sock.sendall((json.dumps({"id": rid, "s": "store", "m": method, "a": args or []}) + "\n").encode())
+        while True:
+            while b"\n" not in self.buf:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    raise ConnectionError("pbos-qamd closed the link")
+                self.buf += chunk
+            line, self.buf = self.buf.split(b"\n", 1)
+            msg = json.loads(line)
+            if msg.get("id") != rid:
+                continue
+            if not msg.get("ok"):
+                raise RuntimeError(str(msg.get("error") or "failed"))
+            return msg.get("v")
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def status():
+    try:
+        v = Link().call("companion_status")
+        emit({"installed": bool(v.get("installed")), "available": bool(v.get("available"))})
+    except Exception:
+        emit({"installed": False, "available": False})
+    return 0
+
+
+def result(job):
+    """The final line for a finished job, or None while it runs."""
+    phase = (job or {}).get("phase", "")
+    if phase in ACTIVE:
+        return None
+    if phase == "done":
+        return {"done": True, "ok": True, "message": "JiNX Companion is installed. It is in the App Store's Barry apps."}
+    if phase == "cancelled":
+        return {"done": True, "ok": False, "message": "The install was cancelled in the App Store."}
+    if job and job.get("needsConsent"):
+        return {"done": True, "ok": False,
+                "message": "JiNX Companion needs your OK before it is installed. Open the App Store, Barry apps, "
+                           "and install it there."}
+    error = (job or {}).get("error") or "unknown error"
+    return {"done": True, "ok": False, "message": "The install did not finish: %s" % error}
+
+
+def install():
+    try:
+        link = Link()
+        try:
+            link.call("install_companion")
+        except RuntimeError as e:
+            if "Already in progress" not in str(e):
+                emit({"done": True, "ok": False, "message": "The App Store cannot install JiNX Companion now: %s" % e})
+                return 0
+        emit({"progress": 0.0, "text": PHASE_TEXT["queued"]})
+        started = time.monotonic()
+        while time.monotonic() - started < TIMEOUT_S:
+            v = link.call("companion_status")
+            job = v.get("job")
+            end = result(job) if job else None
+            if end:
+                emit(end)
+                return 0
+            if job:
+                percent = job.get("percent")
+                emit({"progress": (percent / 100.0) if isinstance(percent, (int, float)) else 0.0,
+                      "text": PHASE_TEXT.get(job.get("phase"), "Installing")})
+            time.sleep(1)
+        emit({"done": True, "ok": False, "message": "The install is taking long. The App Store shows how it goes."})
+    except Exception as e:
+        emit({"done": True, "ok": False, "message": "The App Store could not be reached: %s" % e})
+    return 0
+
+
+def main(argv):
+    if len(argv) == 2 and argv[1] == "status":
+        return status()
+    if len(argv) == 2 and argv[1] == "install":
+        return install()
+    sys.stderr.write("usage: companion-store status|install\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

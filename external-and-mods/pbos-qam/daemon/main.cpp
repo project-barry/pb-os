@@ -106,9 +106,10 @@ public:
         }
         if (!build_script()) return false;
         for (auto& s : sections_) s->start(*this);
-        // Barry Launcher's quick settings (AYN Thor only).
+        // Barry Launcher's quick settings (AYN Thor only), and JiNX's companion
+        // store helper (wherever the App Store is): one link socket.
         for (auto& s : sections_)
-            if (s->name() == "barry")
+            if (s->name() == "barry" || s->name() == "store") {
                 barry_link_start(
                     [this](const std::string& name) -> Section* {
                         for (auto& t : sections_)
@@ -116,6 +117,8 @@ public:
                         return nullptr;
                     },
                     *this);
+                break;
+            }
         Loop::work(remove_old_plugins);
         watch_steam();
         cdp_ = std::thread([this] { cdp_thread(); });

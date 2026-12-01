@@ -10,6 +10,13 @@
 //   GitLab or Forgejo releases feed, into ~/Applications, with a desktop
 //   entry for Desktop Mode. "linksInNotes" takes the downloads from links in
 //   the release notes, for feeds that attach none (Eden's nightlies).
+// - barry: a Barry Launcher app Project Barry makes outside the image (the
+//   "Barry apps" category), from its GitHub releases as Barry Launcher's own
+//   app updates find it (barry_updates.py; storebarry.h), installed and
+//   removed by Barry Launcher's installer, barry-app, run as the user. Not
+//   Steam apps: no shortcut, no artwork. Listed only where Barry Launcher
+//   is installed. An app that comes with a service (a program of its own,
+//   run as the user) installs only once the user agreed (the frontend asks).
 // Unlike Armada's, the DS and 3DS emulators are the stock ones (Flathub's
 // melonDS and Azahar): gamescope's dual-screen branch puts their second
 // window on the AYN Thor's bottom screen, and the Barry section's
@@ -29,7 +36,8 @@
 //
 // Nothing polls: one job runs at a time on a worker thread, and its phase
 // and progress go to the frontend as "jobs" events. Updates are looked up
-// when the page asks (at most hourly, unless the user asks again).
+// each time the App Store opens (unless the last look is under two minutes old), else at most
+// hourly, unless the user asks again.
 
 #include <fcntl.h>
 #include <poll.h>
@@ -44,9 +52,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <regex>
@@ -55,7 +65,11 @@
 #include <tuple>
 #include <utility>
 
+#include "findfiles.h"
+#include "places.h"
 #include "section.h"
+#include "storebarry.h"
+#include "storesources.h"
 #include "util.h"
 
 extern char** environ;
@@ -68,7 +82,11 @@ using pj::Value;
 
 const std::string STATE = "/var/lib/pbos-qam/store.json";
 constexpr double UPDATES_TTL_S = 3600;
+// Opening the App Store looks again unless the last lookup is this recent: fresh releases show
+// right away, and reopening the page in a row cannot use up GitHub's unauthenticated request limit.
+constexpr double UPDATES_OPEN_TTL_S = 120;
 constexpr double FLATPAK_LIST_TTL_S = 3;
+constexpr double BARRY_LIST_TTL_S = 3;
 // Finished jobs stay listed this long, failed ones longer (their error shows).
 constexpr double DONE_TTL_S = 10;
 constexpr double ERROR_TTL_S = 300;
@@ -296,14 +314,29 @@ Release resolve_release(const std::string& feed, const std::string& pattern, boo
     throw std::runtime_error("No download found for this device");
 }
 
+// A Barry app with a service, which the user has not agreed to yet.
+struct NeedsConsent : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Barry Launcher is installed (its installer, which every Barry app goes through).
+bool barry_here() { return can_exec(barry::BARRY_APP); }
+
 // ---------------------------------------------------------------- jobs ---
-const std::set<std::string> ACTIVE = {"queued", "resolving", "downloading", "installing", "removing"};
+const std::set<std::string> ACTIVE = {"queued", "resolving", "downloading", "installing", "removing", "checking"};
+// The job that checks a source the user adds (one at a time).
+const std::string SOURCES_JOB = "sources";
 
 struct Job {
     std::string app_id, action, phase = "queued", error;
     std::optional<int> percent;
     double finished_at = 0;
     std::atomic<bool> cancel{false};
+    // Barry apps: the user agreed to a service; one was needed and missing.
+    bool consent = false, needs_consent = false;
+    // Adding a source: its URL or the list's text, its name; what was found.
+    std::string input, label;
+    Value result;
 
     Value snapshot() const {
         Value v = Value::object();
@@ -312,6 +345,8 @@ struct Job {
         v["phase"] = phase;
         v["percent"] = percent ? Value(*percent) : Value();
         v["error"] = error;
+        v["needsConsent"] = needs_consent;
+        if (!result.is_null()) v["result"] = result;
         return v;
     }
 };
@@ -333,13 +368,15 @@ public:
         }
         cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+        if (lookup_.joinable()) lookup_.join();
     }
 
     Value call(const std::string& m, const Value& a) override {
         if (m == "get_catalog") return catalog_payload();
         if (m == "get_status") return status();
         if (m == "check_updates") return updates(arg(a, 0, false).truthy());
-        if (m == "install") return start_job(a.at(0).str(), "install");
+        if (m == "check_updates_on_open") return updates(false, UPDATES_OPEN_TTL_S);
+        if (m == "install") return start_job(a.at(0).str(), "install", arg(a, 1, false).truthy());
         if (m == "uninstall") return start_job(a.at(0).str(), "uninstall");
         // Tests (pbos-qamd --call, no Steam): the job runs before the answer.
         if (m == "install_now" || m == "uninstall_now") {
@@ -348,6 +385,7 @@ public:
             Job j;
             j.app_id = id;
             j.action = m == "install_now" ? "install" : "uninstall";
+            j.consent = arg(a, 1, false).truthy();
             execute(j);
             return j.snapshot();
         }
@@ -358,17 +396,44 @@ public:
         if (m == "prepare_shortcut") return prepare_shortcut(a.at(0).str());
         if (m == "artwork") return artwork(a.at(0).str(), a.at(1).as_int());
         if (m == "record_art") return record_art(a.at(0).str(), a.at(1).as_int());
+        // The user's own sources of Barry apps.
+        if (m == "source_places") return place_list("store: source lists");
+        if (m == "source_lists") return source_lists(a.at(0).str());
+        if (m == "close_source_places") {
+            close_places();
+            return Value();
+        }
+        if (m == "preview_source_list") return preview_source_list(a.at(0).str());
+        if (m == "add_source_list") return add_source_list(a.at(0).str());
+        if (m == "add_source_url") return add_source_url(a.at(0).str());
+        if (m == "remove_source") return remove_source(a.at(0).str());
+        if (m == "remove_user_app") return remove_user_app(a.at(0).str());
+        // JiNX's offer (/usr/share/JiNX/companion-store, through the link socket)
+        if (m == "companion_status") return companion_status();
+        if (m == "install_companion") return install_companion();
         throw CallError("store has no method " + m);
     }
 
 private:
     // ------------------------------------------------------ catalog ---
-    static std::vector<Value> apps() {
+    // Barry apps only where Barry Launcher is, and only valid ones; then
+    // the user's own (each once, none the catalog has).
+    std::vector<Value> apps() {
         Value c = read_json(catalog_path());
-        return c["apps"].is_array() ? c["apps"].items() : std::vector<Value>{};
+        std::vector<Value> out;
+        if (!c["apps"].is_array()) return out;
+        bool barry = barry_here();
+        for (auto& a : c["apps"].items()) {
+            if (a["install"]["type"].str() == "barry" && (!barry || !barry::entry(a).error.empty())) continue;
+            out.push_back(a);
+        }
+        if (barry)
+            for (auto& a : sources::entries(user_sources(), official_barry()))
+                if (barry::entry(a).error.empty()) out.push_back(a);
+        return out;
     }
 
-    static std::optional<Value> find_app(const std::string& id) {
+    std::optional<Value> find_app(const std::string& id) {
         for (auto& a : apps())
             if (a["id"].str() == id) return a;
         return std::nullopt;
@@ -399,7 +464,15 @@ private:
 
     Value catalog_payload() {
         Value list = Value::array();
+        std::set<std::string> released;
+        {
+            std::lock_guard<std::mutex> g(up_mu_);
+            released = released_;
+        }
         for (const auto& app : apps()) {
+            // An app not published yet ("hideUntilRelease"): listed once its
+            // releases have its file (looked up with the updates).
+            if (!barry::listed(app, released)) continue;
             Value v = Value::object();
             v["id"] = app["id"].str();
             v["name"] = app["name"].str();
@@ -410,11 +483,33 @@ private:
             v["installType"] = app["install"]["type"].str();
             v["desktopOnly"] = app["desktopOnly"].truthy();
             v["launch"] = launch_spec(app);
+            v["user"] = app["user"].truthy();
+            if (app["user"].truthy()) {
+                v["sourceId"] = app["sourceId"].str();
+                v["sourceUrl"] = app["install"]["url"].str();
+                v["direct"] = !app["install"]["direct"].str().empty();
+            }
             list.push(v);
         }
         Value out = Value::object();
         out["apps"] = list;
         out["home"] = desktop_user().home;
+        out["barry"] = barry_here();
+        // The user's sources: each with its apps (store ids).
+        Value srcs = Value::array();
+        if (barry_here())
+            for (const auto& s : user_sources()["sources"].items()) {
+                Value x = Value::object();
+                x["id"] = s["id"].str();
+                x["kind"] = s["kind"].str();
+                x["label"] = s["kind"].str() == "list" ? s["file"].str() : s["url"].str();
+                x["added"] = s["added"].str();
+                Value names = Value::array();
+                for (const auto& a : s["apps"].items()) names.push(a["name"].str());
+                x["apps"] = names;
+                srcs.push(x);
+            }
+        out["sources"] = srcs;
         return out;
     }
 
@@ -458,6 +553,24 @@ private:
         return fp_;
     }
 
+    // A Barry app's installed barry-app.json (nullopt: none), read as the
+    // user: a link in the home must not show the user a root-only file.
+    std::optional<std::string> barry_manifest(const std::string& bid, bool fresh = false) {
+        std::lock_guard<std::mutex> g(bm_mu_);
+        auto it = bm_.find(bid);
+        if (!fresh && it != bm_.end() && now_s() - it->second.second <= BARRY_LIST_TTL_S) return it->second.first;
+        auto r = run_user({"cat", "--", barry::manifest_path(desktop_user().home, bid)}, std::nullopt, 10);
+        std::optional<std::string> text;
+        if (r.started && !r.timed_out && r.code == 0) text = r.out;
+        bm_[bid] = {text, now_s()};
+        return text;
+    }
+
+    void barry_changed() {
+        std::lock_guard<std::mutex> g(bm_mu_);
+        bm_.clear();
+    }
+
     // installed; managed: installed by the App Store (it may update and
     // uninstall it); version: the release tag it installed.
     Value installed_info(const Value& app, const Value& state, const Flatpaks& fp) {
@@ -472,6 +585,10 @@ private:
             // The user's own installation (EmuDeck's): left alone.
             v["managed"] = sys;
             return v;
+        }
+        if (kind == "barry") {
+            std::string bid = barry::entry(app).barry_id;
+            return barry::installed_info(barry_manifest(bid), bid);
         }
         if (kind == "appimage") {
             std::string id = app["id"].str();
@@ -508,13 +625,68 @@ private:
         return out;
     }
 
+    // ------------------------------------------------------ JiNX Companion ---
+    // JiNX's offer: whether JiNX Companion is installed and listed, and the
+    // App Store's own install job for it (the same one its Install button
+    // starts, without the user's consent to a service: that stays the App
+    // Store's to ask). An unreleased entry is "available" only after the
+    // releases were looked up; the first status starts that lookup.
+    Value companion_status() {
+        const auto list = apps();
+        const Value* app = barry::find_barry_app(list, barry::COMPANION_BARRY_ID);
+        std::set<std::string> released;
+        bool looked = false;
+        {
+            std::lock_guard<std::mutex> g(up_mu_);
+            released = released_;
+            looked = up_at_ > 0;
+        }
+        if (app && !looked) look_up_releases();
+        bool installed = false;
+        Value job;
+        if (app) {
+            installed = installed_info(*app, load_state(), Flatpaks{})["installed"].truthy();
+            std::lock_guard<std::mutex> g(mu_);
+            auto it = jobs_.find((*app)["id"].str());
+            if (it != jobs_.end()) job = it->second->snapshot();
+        }
+        return barry::companion_status(app, installed, released, job);
+    }
+
+    Value install_companion() {
+        const auto list = apps();
+        const Value* app = barry::find_barry_app(list, barry::COMPANION_BARRY_ID);
+        if (!app) throw CallError("JiNX Companion is not in the App Store");
+        std::set<std::string> released;
+        {
+            std::lock_guard<std::mutex> g(up_mu_);
+            released = released_;
+        }
+        if (!barry::listed(*app, released)) throw CallError("JiNX Companion has no release yet");
+        return start_job((*app)["id"].str(), "install");
+    }
+
+    // The releases lookup of the updates, once at a time, off the caller's thread.
+    void look_up_releases() {
+        if (lookup_running_.exchange(true)) return;
+        if (lookup_.joinable()) lookup_.join();
+        lookup_ = std::thread([this] {
+            try {
+                updates(false, UPDATES_OPEN_TTL_S);
+            } catch (const std::exception& e) {
+                log("store: release lookup failed: %s", e.what());
+            }
+            lookup_running_ = false;
+        });
+    }
+
     // ------------------------------------------------------ updates ---
-    Value updates(bool force) {
+    Value updates(bool force, double ttl = UPDATES_TTL_S) {
         Value state = load_state();
         Flatpaks fp = flatpaks();
         {
             std::lock_guard<std::mutex> g(up_mu_);
-            if (force || up_at_ <= 0 || now_s() - up_at_ > UPDATES_TTL_S) refresh_updates(state, fp);
+            if (force || up_at_ <= 0 || now_s() - up_at_ > ttl) refresh_updates(state, fp);
         }
         std::lock_guard<std::mutex> g(up_mu_);
         Value out = Value::object();
@@ -534,6 +706,14 @@ private:
                     latest = up_tags_.count(id) ? up_tags_[id] : "";
                 }
                 if (!cur.empty() && !latest.empty() && cur != latest) out[id]["latest"] = up_tags_[id];
+            } else if (kind == "barry" && app["user"].truthy()) {
+                // A user's app: a release other than the one installed (none for a direct download).
+                barry::Entry e = barry::entry(app);
+                auto it = up_user_.find(id);
+                if (e.direct.empty() && it != up_user_.end() && !e.tag.empty() && it->second != e.tag)
+                    out[id]["latest"] = it->second;
+            } else if (kind == "barry" && up_barry_.count(id) && barry::newer(up_barry_[id], info["version"].str())) {
+                out[id]["latest"] = up_barry_[id];
             }
         }
         return out;
@@ -553,8 +733,47 @@ private:
         } else {
             complete = false;
         }
+        std::map<std::string, Value> barry_releases;  // a repository's, asked once
         for (const auto& app : apps()) {
             const Value& in = app["install"];
+            if (in["type"].str() == "barry") {
+                if (app["hideUntilRelease"].truthy() && !app["user"].truthy()) {
+                    // Whether it is published yet; never an error while it is not.
+                    try {
+                        barry::Entry e = barry::entry(app);
+                        if (!barry_releases.count(e.repo)) barry_releases[e.repo] = fetch_json(barry::releases_url(e.repo));
+                        if (barry::published(barry_releases[e.repo], e)) released_.insert(app["id"].str());
+                        else released_.erase(app["id"].str());
+                    } catch (const std::exception&) {
+                        released_.erase(app["id"].str());
+                    }
+                }
+                if (!installed_info(app, state, fp)["managed"].truthy()) continue;
+                if (app["user"].truthy()) {
+                    barry::Entry e = barry::entry(app);
+                    if (!e.direct.empty()) continue;
+                    try {
+                        std::string key = "feed:" + e.feed;
+                        if (!barry_releases.count(key)) barry_releases[key] = fetch_json(e.feed);
+                        auto c = sources::choose(barry_releases[key], e.asset, e.asset_name);
+                        if (c.why.empty()) up_user_[app["id"].str()] = c.tag;
+                        else up_user_.erase(app["id"].str());
+                    } catch (const std::exception&) {
+                        complete = false;
+                    }
+                    continue;
+                }
+                try {
+                    BarryRelease rel = barry_release(barry::entry(app), barry_releases);
+                    long long api = barry_api();
+                    // A version this Barry Launcher cannot install is not offered.
+                    if (api > 0 && barry::min_api(rel.manifest) > api) up_barry_.erase(app["id"].str());
+                    else up_barry_[app["id"].str()] = rel.version;
+                } catch (const std::exception&) {
+                    complete = false;
+                }
+                continue;
+            }
             if (in["type"].str() != "appimage" || in["releases"].str().empty()) continue;
             if (!installed_info(app, state, fp)["managed"].truthy()) continue;
             try {
@@ -597,7 +816,7 @@ private:
         changed();
     }
 
-    Value start_job(const std::string& id, const std::string& action) {
+    Value start_job(const std::string& id, const std::string& action, bool consent = false) {
         if (!find_app(id)) throw CallError("Unknown app: " + id);
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -606,6 +825,7 @@ private:
             auto j = std::make_shared<Job>();
             j->app_id = id;
             j->action = action;
+            j->consent = consent;
             jobs_[id] = j;
             queue_.push_back(id);
             if (!worker_.joinable()) worker_ = std::thread([this] { work(); });
@@ -667,13 +887,23 @@ private:
 
     void execute(Job& j) {
         try {
-            auto app = find_app(j.app_id);
-            if (!app) throw std::runtime_error("No longer in the catalog");
-            if (j.action == "install") install(j, *app);
-            else uninstall(j, *app);
+            if (j.action.rfind("add-", 0) == 0) {
+                add_sources(j);
+            } else {
+                auto app = find_app(j.app_id);
+                if (!app) throw std::runtime_error("No longer in the catalog");
+                if (j.action == "install") install(j, *app);
+                else uninstall(j, *app);
+            }
             std::lock_guard<std::mutex> g(mu_);
             j.phase = "done";
             j.percent.reset();
+        } catch (const NeedsConsent& e) {
+            std::lock_guard<std::mutex> g(mu_);
+            j.phase = "error";
+            j.percent.reset();
+            j.error = e.what();
+            j.needs_consent = true;
         } catch (const Cancelled&) {
             if (auto app = find_app(j.app_id)) cleanup_partial(*app);
             std::lock_guard<std::mutex> g(mu_);
@@ -697,6 +927,7 @@ private:
             throw std::runtime_error("Already installed outside the App Store; update it where it came from");
         if (kind == "flatpak") install_flatpak(j, app);
         else if (kind == "appimage") install_appimage(j, app);
+        else if (kind == "barry") install_barry(j, app);
         else throw std::runtime_error("Unknown install type: " + kind);
         post_install(app);
         if (!launch_spec(app).is_null()) add_pending(app["id"].str());
@@ -795,6 +1026,446 @@ private:
         } catch (const std::exception& e) {
             log("store: %s: no desktop entry: %s", id.c_str(), e.what());
         }
+    }
+
+    // --------------------------------------------------- Barry apps ---
+    struct BarryRelease {
+        barry::Pick pick;
+        std::string version;
+        Value manifest;  // the app's barry-app.json at the release's tag; {} when the entry names none
+    };
+
+    // The newest release of a Barry app and its version (barry_updates'
+    // check). releases: each repository's list, asked once per lookup.
+    BarryRelease barry_release(const barry::Entry& e, std::map<std::string, Value>& releases) {
+        if (!e.error.empty()) throw std::runtime_error("Bad Barry app in the catalog: " + e.error);
+        if (!releases.count(e.repo)) releases[e.repo] = fetch_json(barry::releases_url(e.repo));
+        auto pick = barry::pick_release(releases[e.repo], e);
+        if (!pick) throw std::runtime_error("No download found");
+        BarryRelease rel{*pick, "", Value::object()};
+        if (!e.manifest.empty()) {
+            Value m = fetch_json(barry::manifest_url(e.repo, pick->tag, e.manifest));
+            if (m.is_object()) rel.manifest = m;
+        }
+        auto v = barry::release_version(e, pick->tag, e.manifest.empty() ? nullptr : &rel.manifest);
+        if (!v) throw std::runtime_error("The release " + pick->tag + " has no version for this app");
+        rel.version = *v;
+        return rel;
+    }
+
+    // The newest minApi this Barry Launcher installs (0: unknown).
+    static long long barry_api() { return barry::api_level(read_file(barry::BARRY_APPS_PY).value_or("")); }
+
+    void check_barry_consent(const Job& j, const Value& next, const Value& installed, const std::string& name) {
+        if (!j.consent && barry::needs_consent(next, installed))
+            throw NeedsConsent(name + " comes with a program that runs on this device while the app is open: "
+                               "install it only if you agree.");
+    }
+
+    // A folder of the user's own for downloads, removed (as the user) with
+    // this object.
+    struct DownloadDir {
+        std::string dir;
+        DownloadDir() {
+            const std::string cache = desktop_user().home + "/.cache";
+            need(run_user({"mkdir", "-p", cache}), "Cannot make ~/.cache");
+            auto made = run_user({"mktemp", "-d", "-p", cache, "pbos-store-barry.XXXXXX"});
+            need(made, "Cannot make a download folder");
+            dir = trim(made.out);
+            if (dir.rfind(cache + "/pbos-store-barry.", 0) != 0) throw std::runtime_error("Cannot make a download folder");
+        }
+        ~DownloadDir() { run_user({"rm", "-rf", "--", dir}); }
+        DownloadDir(const DownloadDir&) = delete;
+        DownloadDir& operator=(const DownloadDir&) = delete;
+        // A file name for name in it: the same extension (barry_apps unpacks by it).
+        std::string file(const std::string& name, int n) const {
+            std::string safe;
+            for (char c : name) safe += std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_' || c == '+' ? c : '_';
+            if (safe.size() > 150) safe = safe.substr(safe.size() - 150);
+            return dir + "/" + std::to_string(n) + "-" + (safe.empty() ? "app.zip" : safe);
+        }
+    };
+
+    // url into file, as the user (https only, at most barry_apps' limit),
+    // then its size and GitHub's checksum when the release gives them
+    // (barry_updates.fetch). progress: the download's percent, or none.
+    void download_as_user(const std::atomic<bool>& cancel, const std::function<void(int)>& progress, const std::string& url,
+                          const std::string& file, long long size, const std::string& digest) {
+        if (url.rfind("https://", 0) != 0) throw std::runtime_error("Refusing a download that isn't HTTPS");
+        if (size > barry::MAX_ARCHIVE) throw std::runtime_error("The download is bigger than Barry Launcher installs");
+        static const std::regex pct_re("(\\d{1,3})(?:\\.\\d)?%");
+        std::string tail;
+        int code = run_watched(
+            as_user({"curl", "-fL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "-#", "--max-filesize",
+                     std::to_string(barry::MAX_ARCHIVE), "-A", "pbos-app-store/1.0", "-o", file, url}),
+            user_env(), cancel,
+            [&](std::string_view chunk) {
+                if (!progress) return;
+                std::string s(chunk);
+                int last = -1;
+                for (auto it = std::sregex_iterator(s.begin(), s.end(), pct_re); it != std::sregex_iterator(); ++it)
+                    last = std::min(100, std::stoi((*it)[1]));
+                if (last >= 0) progress(last);
+            },
+            tail, DOWNLOAD_TIMEOUT_S);
+        if (code != 0) {
+            std::string why = last_line(tail);
+            throw std::runtime_error(why.empty() ? "curl ended with " + std::to_string(code) : why);
+        }
+        if (size >= 0) {
+            auto st = run_user({"stat", "-c", "%s", "--", file});
+            need(st, "Cannot read the download");
+            if (trim(st.out) != std::to_string(size)) throw std::runtime_error("the download is not the size the release says");
+        }
+        if (digest.rfind("sha256:", 0) == 0) {
+            auto sum = run_user({"sha256sum", "--", file}, std::nullopt, 120);
+            need(sum, "Cannot check the download");
+            if (lower(sum.out.substr(0, sum.out.find(' '))) != lower(digest.substr(7)))
+                throw std::runtime_error("the download does not match the release's checksum");
+        }
+    }
+
+    // What a downloaded file is (barry_apps.check, as barry-app check runs
+    // it), as the user: sources::check_script's answer.
+    Value check_as_user(const std::string& file) {
+        auto r = run_user({"python3", "-I", "-c", sources::check_script(), dirname(barry::BARRY_APPS_PY), file}, std::nullopt, 120);
+        auto m = Value::parse(trim(r.out));
+        if (!r.started || r.timed_out || !m || !m->is_object()) {
+            std::string why = trim(r.err);
+            throw std::runtime_error("Barry Launcher's check did not run" + (why.empty() ? "" : ": " + why.substr(0, 300)));
+        }
+        return *m;
+    }
+
+    // The installed manifest of a Barry app, or null.
+    Value barry_installed(const std::string& bid) {
+        auto text = barry_manifest(bid, true);
+        if (!barry::installed_info(text, bid)["installed"].truthy()) return Value();
+        return *Value::parse(*text);
+    }
+
+    // Downloaded as the user into a folder of the user's own, checked by
+    // Barry Launcher's library, then installed by barry-app (through Barry
+    // Launcher when it runs, so the home screen shows it at once). A user's
+    // app: from its feed (the file last installed when still there) or its
+    // direct download, and what was installed noted in its source.
+    void install_barry(Job& j, const Value& app) {
+        barry::Entry e = barry::entry(app);
+        if (!e.error.empty()) throw std::runtime_error("Bad Barry app: " + e.error);
+        std::string name = app["name"].str(app["id"].str());
+        set_phase(j, "resolving");
+        Value installed = barry_installed(e.barry_id);
+        std::vector<sources::Asset> candidates;
+        std::string tag;
+        if (e.user) {
+            Value next = Value::object();
+            if (e.service) next["service"] = "yes";  // as seen when it was added
+            check_barry_consent(j, next, installed, name);
+            if (!e.direct.empty()) {
+                sources::Asset a;
+                std::string path = e.direct.substr(0, e.direct.find_first_of("?#"));
+                a.name = path.substr(path.find_last_of('/') + 1);
+                a.url = e.direct;
+                candidates.push_back(a);
+            } else {
+                sources::Choice c = sources::choose(fetch_json(e.feed), e.asset, e.asset_name);
+                if (!c.why.empty()) throw std::runtime_error(sources::reason_text(c.why));
+                candidates = c.candidates;
+                tag = c.tag;
+            }
+        } else {
+            std::map<std::string, Value> releases;
+            BarryRelease rel = barry_release(e, releases);
+            long long api = barry_api();
+            if (api > 0 && barry::min_api(rel.manifest) > api)
+                throw std::runtime_error(name + " " + rel.version + " needs a newer Barry Launcher: update PB-OS first");
+            check_barry_consent(j, rel.manifest, installed, name);
+            if (!barry::download_allowed(rel.pick.url)) throw std::runtime_error("Refusing a download that isn't on GitHub");
+            sources::Asset a;
+            a.name = rel.pick.file;
+            a.url = rel.pick.url;
+            a.size = rel.pick.size;
+            a.digest = rel.pick.digest;
+            candidates.push_back(a);
+            tag = rel.pick.tag;
+        }
+
+        DownloadDir dir;
+        std::string why, file, asset_name;
+        Value m;
+        int n = 0;
+        for (const auto& a : candidates) {
+            std::string f = dir.file(a.name, ++n);
+            set_phase(j, "downloading", 0);
+            try {
+                download_as_user(j.cancel, [&](int pct) { set_phase(j, "downloading", pct); }, a.url, f, a.size, a.digest);
+            } catch (const std::runtime_error& err) {
+                if (why.empty()) why = "Download failed: " + std::string(err.what());
+                continue;
+            }
+            set_phase(j, "installing");
+            Value c = check_as_user(f);
+            if (!c["ok"].truthy()) {
+                std::string code = c["reason"].str();
+                if (why.empty() || code == "minapi")
+                    why = code == "minapi" ? sources::reason_text("minapi", Value(c["minApi"].str()))
+                          : code == "notapp" ? sources::reason_text("notapp")
+                                             : sources::reason_text("invalid", Value(c["message"].str()));
+                continue;
+            }
+            if (c["id"].str() != e.barry_id) {
+                if (why.empty()) why = "The download is another app (" + c["id"].str() + ")";
+                continue;
+            }
+            file = f;
+            asset_name = a.name;
+            m = c;
+            break;
+        }
+        if (file.empty()) throw std::runtime_error(why.empty() ? "No download found" : why);
+        check_barry_consent(j, m, installed, name);
+        auto r = run_user({barry::BARRY_APP, "install", file}, std::nullopt, 180);
+        barry_changed();
+        need(r, "Barry Launcher did not install it");
+        if (e.user) {
+            try {
+                mutate_sources([&](Value& doc) { sources::set_installed(doc, e.barry_id, tag, asset_name, m["version"].str()); });
+            } catch (const std::exception& err) {
+                log("store: %s: installed, not noted in its source: %s", e.barry_id.c_str(), err.what());
+            }
+        }
+    }
+
+    // ------------------------------------------------- user sources ---
+    // ~/.config/pb-os/store-sources.json, read and written as the user.
+    std::string sources_file() { return desktop_user().home + "/" + sources::FILE; }
+
+    Value user_sources(bool fresh = false) {
+        std::lock_guard<std::mutex> g(srcc_mu_);
+        if (!fresh && srcc_at_ > 0 && now_s() - srcc_at_ <= BARRY_LIST_TTL_S) return srcc_;
+        auto r = run_user({"cat", "--", sources_file()}, std::nullopt, 10);
+        srcc_ = sources::parse_file(r.started && r.code == 0 ? r.out : "");
+        srcc_at_ = now_s();
+        return srcc_;
+    }
+
+    void mutate_sources(const std::function<void(Value&)>& fn) {
+        std::lock_guard<std::mutex> g(src_mu_);
+        Value doc = user_sources(true);
+        fn(doc);
+        std::string file = sources_file();
+        std::string dir = dirname(file);
+        need(run_user({"mkdir", "-p", dir}), "Cannot make ~/.config/pb-os");
+        std::string tmp = dir + "/.store-sources.json.pbos-tmp";
+        RunOpts o;
+        o.env = user_env();
+        o.input = doc.dump(1) + "\n";
+        need(run(as_user({"tee", tmp}), o), "Cannot write your sources");
+        need(run_user({"mv", "-f", "-T", tmp, file}), "Cannot write your sources");
+        std::lock_guard<std::mutex> g2(srcc_mu_);
+        srcc_at_ = 0;
+    }
+
+    // The catalog's Barry apps: barry id -> name (each listed once, from the catalog).
+    static std::map<std::string, std::string> official_barry() {
+        std::map<std::string, std::string> out;
+        Value c = read_json(catalog_path());
+        for (const auto& a : c["apps"].items())
+            if (a["install"]["type"].str() == "barry") out[a["install"]["barryId"].str()] = a["name"].str();
+        return out;
+    }
+
+    static std::string iso_now() {
+        time_t t = time(nullptr);
+        tm g{};
+        gmtime_r(&t, &g);
+        char buf[32];
+        strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &g);
+        return buf;
+    }
+
+    // A source list in Downloads, on the SD card or a USB drive (where
+    // source_lists found it): not a link, inside one of those places, at
+    // most sources::MAX_LIST_BYTES. Read as Import APK reads its files.
+    std::string read_source_list(const std::string& path) {
+        std::string real = realpath(path);
+        bool inside = false;
+        for (const auto& place : {"downloads", "sd", "usb"})
+            for (const auto& r : place_roots(place, "store: source lists")) {
+                std::string root = realpath(r);
+                inside = inside || (!root.empty() && real.rfind(root + "/", 0) == 0);
+            }
+        if (!inside || is_link(path) || lower(real).size() < 5 || lower(real).substr(real.size() - 4) != ".csv")
+            throw CallError("Not a source list in Downloads, on the SD card or on a USB drive");
+        int fd = ::open(real.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) throw CallError("Cannot read " + basename(real));
+        struct stat st {};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > sources::MAX_LIST_BYTES) {
+            ::close(fd);
+            throw CallError(basename(real) + " is bigger than 1 MiB");
+        }
+        std::string text(static_cast<size_t>(st.st_size), '\0');
+        ssize_t got = ::read(fd, text.data(), text.size());
+        ::close(fd);
+        if (got < 0) throw CallError("Cannot read " + basename(real));
+        text.resize(static_cast<size_t>(got));
+        return text;
+    }
+
+    // The .csv files in a place, each with its quick check (no network).
+    Value source_lists(const std::string& place) {
+        Value files = Value::array();
+        auto csv = [](const std::string& n) { return lower(n).size() > 4 && lower(n).substr(n.size() - 4) == ".csv"; };
+        for (const auto& r : place_roots(place, "store: source lists"))
+            if (is_dir(r)) find_files(r, csv, files);
+        for (auto& f : files.items()) {
+            try {
+                auto q = sources::quick_check(sources::parse_list(read_source_list(f["path"].str())));
+                f["links"] = q["links"];
+                f["skipped"] = static_cast<long long>(q["skipped"].size());
+            } catch (const std::exception& e) {
+                f["links"] = 0;
+                f["skipped"] = 0;
+                f["error"] = e.what();
+            }
+        }
+        return files;
+    }
+
+    Value preview_source_list(const std::string& path) {
+        Value q = sources::quick_check(sources::parse_list(read_source_list(path)));
+        q["file"] = basename(path);
+        return q;
+    }
+
+    Value start_source_job(const std::string& action, const std::string& input, const std::string& label) {
+        std::lock_guard<std::mutex> g(mu_);
+        auto it = jobs_.find(SOURCES_JOB);
+        if (it != jobs_.end() && ACTIVE.count(it->second->phase)) throw CallError("Already checking a source");
+        auto j = std::make_shared<Job>();
+        j->app_id = SOURCES_JOB;
+        j->action = action;
+        j->input = input;
+        j->label = label;
+        jobs_[SOURCES_JOB] = j;
+        queue_.push_back(SOURCES_JOB);
+        if (!worker_.joinable()) worker_ = std::thread([this] { work(); });
+        return true;
+    }
+
+    Value add_source_url(const std::string& url) {
+        if (!barry_here()) throw CallError("Barry Launcher is not installed");
+        auto u = sources::classify(url);
+        if (u.kind.empty()) throw CallError("Not added: " + u.why);
+        Value r = start_source_job("add-url", trim(url), trim(url));
+        cv_.notify_all();
+        changed();
+        return r;
+    }
+
+    Value add_source_list(const std::string& path) {
+        if (!barry_here()) throw CallError("Barry Launcher is not installed");
+        std::string text = read_source_list(path);
+        if (sources::parse_list(text).lines.empty()) throw CallError("No app links found");
+        Value r = start_source_job("add-list", text, basename(path));
+        cv_.notify_all();
+        changed();
+        return r;
+    }
+
+    // The network for prove(): downloads go into one folder of the user's,
+    // emptied after each app.
+    class ProveNet : public sources::Net {
+    public:
+        ProveNet(Store& s, Job& j, DownloadDir& d) : s_(s), j_(j), d_(d) {}
+        Value get_json(const std::string& url) override { return fetch_json(url); }
+        std::string download(const std::string& url, const std::string& name, long long size,
+                             const std::string& digest) override {
+            std::string f = d_.file(name, ++n_);
+            s_.download_as_user(j_.cancel, nullptr, url, f, size, digest);
+            files_.push_back(f);
+            return f;
+        }
+        Value check(const std::string& path) override { return s_.check_as_user(path); }
+        void clear() {
+            for (const auto& f : files_) run_user({"rm", "-f", "--", f});
+            files_.clear();
+        }
+
+    private:
+        Store& s_;
+        Job& j_;
+        DownloadDir& d_;
+        int n_ = 0;
+        std::vector<std::string> files_;
+    };
+
+    // Each app proven before it is added (sources::prove); a line that
+    // fails never stops the others. Nothing is written when none passed.
+    void add_sources(Job& j) {
+        set_phase(j, "checking", 0);
+        sources::List list;
+        if (j.action == "add-url") {
+            sources::Line l;
+            l.number = 1;
+            l.url = j.input;
+            l.where = sources::classify(j.input);
+            list.lines.push_back(l);
+        } else {
+            list = sources::parse_list(j.input);
+        }
+        auto official = official_barry();
+        auto listed = sources::listed(user_sources(true));
+        DownloadDir dir;
+        ProveNet net(*this, j, dir);
+        Value lines = Value::array();
+        std::vector<Value> added;
+        size_t done = 0;
+        for (const auto& line : list.lines) {
+            sources::Proof p = sources::prove(line, net, official, listed);
+            net.clear();
+            Value x = Value::object();
+            x["line"] = line.number;
+            x["url"] = line.url;
+            x["ok"] = p.ok;
+            x["code"] = p.code;
+            x["why"] = p.why;
+            if (p.ok) {
+                x["name"] = p.app["name"];
+                x["version"] = p.app["version"];
+                x["id"] = p.app["barryId"];
+                listed.insert(p.app["barryId"].str());
+                added.push_back(p.app);
+            }
+            lines.push(x);
+            set_phase(j, "checking", static_cast<int>(++done * 100 / list.lines.size()));
+        }
+        if (!added.empty())
+            mutate_sources([&](Value& doc) {
+                sources::add_source(doc, j.action == "add-list" ? "list" : "url", j.label, added, iso_now());
+            });
+        Value result = Value::object();
+        result["source"] = j.label;
+        result["added"] = static_cast<long long>(added.size());
+        result["lines"] = lines;
+        result["skipped"] = sources::quick_check(list)["skipped"];
+        std::lock_guard<std::mutex> g(mu_);
+        j.result = result;
+    }
+
+    Value remove_source(const std::string& id) {
+        bool done = false;
+        mutate_sources([&](Value& doc) { done = sources::remove_source(doc, id); });
+        return done;
+    }
+
+    Value remove_user_app(const std::string& store_id) {
+        auto app = find_app(store_id);
+        if (!app || !(*app)["user"].truthy()) throw CallError("Not one of your apps");
+        bool done = false;
+        std::string bid = (*app)["install"]["barryId"].str();
+        mutate_sources([&](Value& doc) { done = sources::remove_app(doc, bid); });
+        return done;
     }
 
     void cleanup_partial(const Value& app) {
@@ -924,6 +1595,11 @@ private:
             if (plain_name(file)) need(run_user({"rm", "-f", "--", apps_dir() + "/" + file}), "Cannot remove it");
             remove_desktop_entry(id);
             mutate_state([&](Value& s) { s["appimages"].erase(id); });
+        } else if (kind == "barry") {
+            // As Barry Launcher removes an app: with what it saved.
+            auto r = run_user({barry::BARRY_APP, "remove", barry::entry(app).barry_id}, std::nullopt, 60);
+            barry_changed();
+            need(r, "Barry Launcher did not remove it");
         }
     }
 
@@ -1044,8 +1720,19 @@ private:
     double fp_at_ = 0;
     std::mutex up_mu_;
     double up_at_ = 0;
+    std::thread lookup_;                           // look_up_releases()
+    std::atomic<bool> lookup_running_{false};
     std::set<std::string> up_flatpak_;
     std::map<std::string, std::string> up_tags_, up_stamps_;
+    std::map<std::string, std::string> up_barry_;  // Barry apps' newest versions
+    std::set<std::string> released_;               // hideUntilRelease apps with a release (up_mu_)
+    std::map<std::string, std::string> up_user_;   // the user's apps' newest release tags
+    std::mutex src_mu_;                            // one change to the sources file at a time
+    std::mutex srcc_mu_;
+    Value srcc_;                                   // the sources file, as read
+    double srcc_at_ = 0;
+    std::mutex bm_mu_;
+    std::map<std::string, std::pair<std::optional<std::string>, double>> bm_;  // installed manifests, as read
 };
 
 }  // namespace
