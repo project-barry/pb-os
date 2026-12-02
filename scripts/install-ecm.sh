@@ -50,7 +50,7 @@ mkdir -p "$tmp/build" "$tmp/stage"
 tar -xJf "$TGZ" -C "$tmp"
 run() {
   bwrap --ro-bind "$R" / \
-    --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run \
+    --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /tmp --tmpfs /run \
     --ro-bind "$tmp/extra-cmake-modules-${ECM_VER}" /tmp/src \
     --bind "$tmp/build" /tmp/build \
     --bind "$tmp/stage" /tmp/stage \

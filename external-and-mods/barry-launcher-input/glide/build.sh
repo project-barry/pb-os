@@ -19,7 +19,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/src"
 cp -r "$HERE"/CMakeLists.txt "$HERE"/*.cpp "$HERE"/*.h "$HERE"/*.inc "$HERE"/tools "$work/src/"
 run() {
-  bwrap --ro-bind "$R" / --bind "$work" /build --dev /dev --proc /proc --tmpfs /tmp \
+  bwrap --ro-bind "$R" / --bind "$work" /build --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /tmp \
     --unshare-pid --die-with-parent --chdir /build --setenv PATH /usr/bin --setenv HOME /tmp "$@"
 }
 run cmake -S /build/src -B /build/out -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null

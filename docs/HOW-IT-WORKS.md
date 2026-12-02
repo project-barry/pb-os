@@ -235,14 +235,11 @@ too).
 
 ### Desktop Mode: no "requested access to input devices" prompt
 
-Steam moves the pointer through X11 XTest. The Frame base ships KWin 6.2.5,
-which sends that through the RemoteDesktop portal, so KDE asks for permission
-at every Desktop Mode login. The Steam Deck runs KWin 6.4, where Valve's
-kwinrc setting `XwaylandEisNoPrompt=true` makes KWin hand Xwayland its own
-input socket instead. PB-OS rebuilds KWin 6.2.5 with the three patches
-Valve used for the same thing on the Deck before 6.4
-(`scripts/build-kwin-6.2.5.sh`, `external-and-mods/kwin-pbos/`). The script
-stops itself once the base ships KWin 6.4 or newer.
+Steam moves the pointer through X11 XTest. KWin 6.2.5 (the Frame base up to
+SteamOS 0.4.5) sent that through the RemoteDesktop portal, so KDE asked for
+permission at every Desktop Mode login. From SteamOS 0.5.11 the base ships
+KWin 6.6, where Valve's kwinrc setting `XwaylandEisNoPrompt=true` makes KWin
+hand Xwayland its own input socket instead, so PB-OS no longer rebuilds KWin.
 
 ### Test images: remote access without setup
 

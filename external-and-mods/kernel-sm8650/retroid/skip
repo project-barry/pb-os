@@ -15,3 +15,15 @@
 0067-arm64-dts-qcom-add-common-dtsi-for-QCS8550-Retroid-P.patch
 0068-arm64-dts-qcom-add-Retroid-Pocket-6.patch
 0069-arm64-dts-qcom-add-Retroid-Pocket-Nova.patch
+# In 7.3.x stable (7.3.7 has them; the 7.3 base did not):
+0003-dt-bindings-vendor-prefixes-Add-Retroid-Pocket.patch  # in 7.3.x stable
+0014-dt-bindings-clock-qcom-milos-camcc-Add-missing-power.patch  # in 7.3.x stable
+0015-dt-bindings-clock-qcom-milos-videocc-Add-missing-pow.patch  # in 7.3.x stable
+0016-arm64-dts-qcom-milos-Add-power-domains-for-camcc-and.patch  # in 7.3.x stable
+0063-PCI-qcom-Honor-IOMMU-provider-s-iommu-cells-in-qcom_.patch  # in 7.3.x stable
+# WCN7750 hybrid bus: 7.3.x stable reworked the AHB NAPI cleanup in ahb.c;
+# rebased onto 7.3.7 as all/patches/0000 (the Duo is SOC=all only).
+0062-wifi-ath12k-ahb-add-the-WCN7750-hybrid-bus-transport.patch  # rebased: all/patches/0000
+# Eliza Iris: 7.3.x stable has one firmware_desc again (no _gen1/_gen2);
+# rebased onto 7.3.7 as all/patches/0000 (the Duo is SOC=all only).
+0035-media-iris-add-Eliza-platform-support.patch  # rebased: all/patches/0000

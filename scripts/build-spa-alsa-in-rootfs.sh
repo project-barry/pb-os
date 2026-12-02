@@ -79,7 +79,7 @@ mkdir -p "$BUILD"
 run() {
   bwrap --bind "$OVL/root" / \
     --bind "$CLONE" /mnt/src --bind "$BUILD" /mnt/build --bind "$MESON" /opt/meson \
-    --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp \
+    --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /run --tmpfs /tmp \
     --unshare-pid --unshare-net --die-with-parent --chdir /mnt/src \
     --setenv PATH /usr/bin --setenv HOME /tmp \
     "$@"
@@ -95,8 +95,8 @@ log "ninja"
 run ninja -C /mnt/build/meson spa/plugins/alsa/libspa-alsa.so
 run strip -o /mnt/build/libspa-alsa.so /mnt/build/meson/spa/plugins/alsa/libspa-alsa.so
 [[ -f "$BUILD/libspa-alsa.so" ]] || die "no libspa-alsa.so"
-if strings "$BUILD/libspa-alsa.so" | grep -q 'GLIBC_2\.4[0-9]'; then
-  die "libspa-alsa.so links against a newer glibc than the Frame"
+if newer="$("$SCRIPT_DIR/needs-newer-glibc.sh" "$R" "$BUILD/libspa-alsa.so")"; then
+  die "libspa-alsa.so links against a newer glibc than the rootfs: $newer"
 fi
 printf '%s\n' "$stamp" > "$BUILD/stamp"
 log "OK: $BUILD/libspa-alsa.so"

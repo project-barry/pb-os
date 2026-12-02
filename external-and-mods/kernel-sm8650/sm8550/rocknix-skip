@@ -21,3 +21,7 @@
 0033_leds--Add-driver-for-HEROIC-HTR3212.patch
 # and QCE runtime PM + interconnect scaling (merged in 7.3).
 v6_20260210_quic_utiwari_crypto_qce_add_runtime_pm_and_interconnect_bandwidth_scaling_support.patch
+#
+# ROCKNIX mainline: 7.3.x stable renamed drivers/bluetooth/btusb.c to
+# btusb_main.c; retargeted copy in patches/0000 (same name).
+0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch  # btusb.c renamed in 7.3.x stable: sm8550/patches/0000

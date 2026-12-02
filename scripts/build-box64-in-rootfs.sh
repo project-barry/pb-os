@@ -24,7 +24,7 @@ run() {
   bwrap --bind "$R" / \
     --bind /tmp /tmp \
     --bind "$SRC" /src/box64 \
-    --dev /dev --proc /proc --tmpfs /run \
+    --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /run \
     --unshare-pid --die-with-parent --chdir /tmp \
     "$@"
 }
@@ -47,8 +47,8 @@ if [[ -f "$R/etc/binfmt.d/box64.conf" ]]; then
   cp -a "$R/etc/binfmt.d/box64.conf" "$R/usr/lib/binfmt.d/box64.conf"
 fi
 
-if strings "$R/usr/local/bin/box64" | grep -q 'GLIBC_2\.43'; then
-  echo "ERROR: box64 still needs GLIBC_2.43 — not a Frame build" >&2
+if newer="$("$SCRIPT_DIR/needs-newer-glibc.sh" "$R" "$R/usr/local/bin/box64")"; then
+  echo "ERROR: box64 needs $newer — not a build for this rootfs" >&2
   exit 1
 fi
-echo "OK: Box64 installed into $R (no GLIBC_2.43)"
+echo "OK: Box64 installed into $R (fits the rootfs's glibc)"

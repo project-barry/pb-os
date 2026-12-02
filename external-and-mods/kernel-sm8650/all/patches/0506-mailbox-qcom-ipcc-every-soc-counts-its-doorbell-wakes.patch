@@ -9,10 +9,13 @@ doorbell always woke deep sleep, and the KONKR Pocket FIT's charge rest
 needs the count there too: register the wakeup source and the syscore ops
 for every instance, and let deep_wake=N mask the other SoCs across the
 whole of suspend-to-RAM (0019's switch).
+
+Rebased onto Linux 7.3.7 (context only: stable's remove() has no
+disable_irq_wake()). Code unchanged.
 ---
 --- a/drivers/mailbox/qcom-ipcc.c
 +++ b/drivers/mailbox/qcom-ipcc.c
-@@ -45,7 +45,7 @@
+@@ -46,7 +46,7 @@
   */
  static bool deep_wake = true;
  module_param(deep_wake, bool, 0644);
@@ -21,7 +24,7 @@ whole of suspend-to-RAM (0019's switch).
  
  /**
   * struct qcom_ipcc_chan_info - Per-mailbox-channel info
-@@ -302,7 +302,12 @@
+@@ -308,7 +308,12 @@ static int qcom_ipcc_suspend_late(struct device *dev)
  {
  	struct qcom_ipcc *ipcc = dev_get_drvdata(dev);
  
@@ -35,7 +38,7 @@ whole of suspend-to-RAM (0019's switch).
  		disable_irq(ipcc->irq);
  		ipcc->masked = true;
  	}
-@@ -454,17 +459,16 @@
+@@ -460,17 +465,16 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
  	 * A lazy disable leaves the GIC enable bit set, and a doorbell on the
  	 * still-powered GIC then wakes suspend-to-RAM despite the masking.
  	 */
@@ -61,8 +64,8 @@ whole of suspend-to-RAM (0019's switch).
  
  	ret = devm_request_irq(&pdev->dev, ipcc->irq, qcom_ipcc_irq_fn,
  			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND |
-@@ -475,8 +479,7 @@
- 	}
+@@ -479,8 +483,7 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
+ 		goto err_req_irq;
  
  	platform_set_drvdata(pdev, ipcc);
 -	if (ipcc->mask_on_s2ram)
@@ -71,7 +74,7 @@ whole of suspend-to-RAM (0019's switch).
  
  	return 0;
  
-@@ -494,8 +497,7 @@
+@@ -496,8 +499,7 @@ static void qcom_ipcc_remove(struct platform_device *pdev)
  {
  	struct qcom_ipcc *ipcc = platform_get_drvdata(pdev);
  
@@ -79,5 +82,5 @@ whole of suspend-to-RAM (0019's switch).
 -		unregister_syscore(&ipcc->syscore);
 +	unregister_syscore(&ipcc->syscore);
  	wakeup_source_unregister(ipcc->ws);
- 	disable_irq_wake(ipcc->irq);
  	irq_domain_remove(ipcc->irq_domain);
+ }

@@ -28,12 +28,12 @@
 // after each. (Lux's Thor reports, 10-23: the ADSP's playback stream stops
 // ~15 s after it starts while everything after it is powered.)
 //
-// SDL2 for the window, the controller (Steam's virtual pad), keys and touch;
-// SDL2_ttf with Noto Sans for the text. Barry's head is drawn from its
+// SDL3 for the window, the controller (Steam's virtual pad), keys and touch;
+// SDL3_ttf with Noto Sans for the text. Barry's head is drawn from its
 // pixels (the PB-OS Quick Access icon's, ../pbos-qam/frontend/src/loader.js).
 
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_ttf.h>
+#include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
 
 #include <algorithm>
 #include <atomic>
@@ -316,23 +316,26 @@ public:
         // SDL's HIDAPI detached usbhid from the Deck controller's USB/IP
         // interface on the Nova (2026-10-21) and Steam lost the controller.
         SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");
-        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0 || TTF_Init() != 0) {
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS) || !TTF_Init()) {
             fprintf(stderr, "pbos-sound-check: %s\n", SDL_GetError());
             return false;
         }
-        win_ = SDL_CreateWindow("PB-OS Sound Check", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
-                                SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI);
-        ren_ = win_ ? SDL_CreateRenderer(win_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC) : nullptr;
+        win_ = SDL_CreateWindow("PB-OS Sound Check", 1280, 720, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        ren_ = win_ ? SDL_CreateRenderer(win_, nullptr) : nullptr;
+        if (ren_) SDL_SetRenderVSync(ren_, 1);
         if (!ren_) {
             fprintf(stderr, "pbos-sound-check: %s\n", SDL_GetError());
             return false;
         }
         if (!layout()) {
-            fprintf(stderr, "pbos-sound-check: %s\n", TTF_GetError());
+            fprintf(stderr, "pbos-sound-check: %s\n", SDL_GetError());
             return false;
         }
-        for (int i = 0; i < SDL_NumJoysticks(); i++)
-            if (SDL_IsGameController(i)) SDL_GameControllerOpen(i);
+        int npads = 0;
+        if (SDL_JoystickID* pads = SDL_GetGamepads(&npads)) {
+            for (int i = 0; i < npads; i++) SDL_OpenGamepad(pads[i]);
+            SDL_free(pads);
+        }
         top_ = sink_exists(TOP);
         welcome();
         return true;
@@ -358,7 +361,7 @@ private:
     // The fonts for the window's size, again when it changes.
     bool layout() {
         int w, h;
-        SDL_GetRendererOutputSize(ren_, &w, &h);
+        if (!SDL_GetCurrentRenderOutputSize(ren_, &w, &h)) return false;
         if (text_ && w == w_ && h == h_) return true;
         w_ = w;
         h_ = h;
@@ -369,7 +372,7 @@ private:
         title_ = TTF_OpenFont(FONT_BOLD, unit * 3 / 2);
         btn_ = TTF_OpenFont(FONT_BOLD, unit);
         if (!text_ || !title_ || !btn_) return false;
-        for (TTF_Font* f : {text_, title_, btn_}) TTF_SetFontWrappedAlign(f, TTF_WRAPPED_ALIGN_CENTER);
+        for (TTF_Font* f : {text_, title_, btn_}) TTF_SetFontWrapAlignment(f, TTF_HORIZONTAL_ALIGN_CENTER);
         return true;
     }
 
@@ -691,33 +694,33 @@ private:
     }
     void handle(const SDL_Event& e) {
         switch (e.type) {
-        case SDL_QUIT: quit_ = true; break;
-        case SDL_CONTROLLERDEVICEADDED: SDL_GameControllerOpen(e.cdevice.which); break;
-        case SDL_CONTROLLERBUTTONDOWN:
-            switch (e.cbutton.button) {
-            case SDL_CONTROLLER_BUTTON_A: press(); break;
-            case SDL_CONTROLLER_BUTTON_B: if (!scr_.busy && !scr_.locked) quit_ = true; break;
-            case SDL_CONTROLLER_BUTTON_DPAD_UP: case SDL_CONTROLLER_BUTTON_DPAD_LEFT: move(-1); break;
-            case SDL_CONTROLLER_BUTTON_DPAD_DOWN: case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: move(1); break;
+        case SDL_EVENT_QUIT: quit_ = true; break;
+        case SDL_EVENT_GAMEPAD_ADDED: SDL_OpenGamepad(e.gdevice.which); break;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            switch (e.gbutton.button) {
+            case SDL_GAMEPAD_BUTTON_SOUTH: press(); break;
+            case SDL_GAMEPAD_BUTTON_EAST: if (!scr_.busy && !scr_.locked) quit_ = true; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: case SDL_GAMEPAD_BUTTON_DPAD_LEFT: move(-1); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: move(1); break;
             }
             break;
-        case SDL_CONTROLLERAXISMOTION:
-            if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
-                int dir = e.caxis.value > 20000 ? 1 : e.caxis.value < -20000 ? -1 : 0;
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+            if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+                int dir = e.gaxis.value > 20000 ? 1 : e.gaxis.value < -20000 ? -1 : 0;
                 if (dir && dir != stick_) move(dir);
                 stick_ = dir;
             }
             break;
-        case SDL_KEYDOWN:
-            switch (e.key.keysym.sym) {
+        case SDL_EVENT_KEY_DOWN:
+            switch (e.key.key) {
             case SDLK_RETURN: case SDLK_SPACE: press(); break;
             case SDLK_ESCAPE: if (!scr_.busy && !scr_.locked) quit_ = true; break;
             case SDLK_UP: case SDLK_LEFT: move(-1); break;
             case SDLK_DOWN: case SDLK_RIGHT: case SDLK_TAB: move(1); break;
             }
             break;
-        case SDL_MOUSEBUTTONUP: {  // touch arrives as the mouse too
-            int x = e.button.x, y = e.button.y;
+        case SDL_EVENT_MOUSE_BUTTON_UP: {  // touch arrives as the mouse too
+            int x = static_cast<int>(e.button.x), y = static_cast<int>(e.button.y);
             int ww, wh;
             SDL_GetWindowSize(win_, &ww, &wh);
             if (ww > 0 && wh > 0) { x = x * w_ / ww; y = y * h_ / wh; }
@@ -737,21 +740,24 @@ private:
     // ---- drawing ----
     void text(TTF_Font* f, const std::string& s, int x, int y, int wrap, SDL_Color c, bool center = false, int* hout = nullptr) {
         if (s.empty()) { if (hout) *hout = 0; return; }
-        SDL_Surface* surf = TTF_RenderUTF8_Blended_Wrapped(f, s.c_str(), c, static_cast<Uint32>(wrap));
+        SDL_Surface* surf = TTF_RenderText_Blended_Wrapped(f, s.c_str(), 0, c, wrap);
         if (!surf) return;
         SDL_Texture* t = SDL_CreateTextureFromSurface(ren_, surf);
-        SDL_Rect r{center ? x + (wrap - surf->w) / 2 : x, y, surf->w, surf->h};
-        SDL_RenderCopy(ren_, t, nullptr, &r);
+        SDL_FRect r{static_cast<float>(center ? x + (wrap - surf->w) / 2 : x), static_cast<float>(y),
+                    static_cast<float>(surf->w), static_cast<float>(surf->h)};
+        SDL_RenderTexture(ren_, t, nullptr, &r);
         if (hout) *hout = surf->h;
         SDL_DestroyTexture(t);
-        SDL_FreeSurface(surf);
+        SDL_DestroySurface(surf);
     }
 
     void head(int x, int y, int px) {
         SDL_SetRenderDrawColor(ren_, 0xf2, 0xf4, 0xf8, 255);
         for (const auto& run : HEAD) {
             SDL_Rect r{x + run[1] * px, y + run[0] * px, run[2] * px, px};
-            SDL_RenderFillRect(ren_, &r);
+            SDL_FRect fr;
+            SDL_RectToFRect(&r, &fr);
+            SDL_RenderFillRect(ren_, &fr);
         }
     }
 
@@ -774,19 +780,21 @@ private:
             int dots = static_cast<int>(SDL_GetTicks() / 400 % 4);
             text(btn_, std::string(static_cast<size_t>(dots), '.') + " ", margin, y, col, {0x1a, 0x9f, 0xff, 255}, true);
         }
-        int bh = TTF_FontHeight(btn_) * 2, bw = std::min(col, w_ * 2 / 3), bx = (w_ - bw) / 2;
+        int bh = TTF_GetFontHeight(btn_) * 2, bw = std::min(col, w_ * 2 / 3), bx = (w_ - bw) / 2;
         for (size_t i = 0; i < scr_.buttons.size(); i++) {
             Button& b = scr_.buttons[i];
             b.r = {bx, y, bw, bh};
             bool on = i == focus_;
             SDL_SetRenderDrawColor(ren_, on ? 0x1a : 0x2a, on ? 0x9f : 0x33, on ? 0xff : 0x44, 255);
-            SDL_RenderFillRect(ren_, &b.r);
-            int lh = TTF_FontHeight(btn_);
+            SDL_FRect fr;
+            SDL_RectToFRect(&b.r, &fr);
+            SDL_RenderFillRect(ren_, &fr);
+            int lh = TTF_GetFontHeight(btn_);
             text(btn_, b.label, bx, y + (bh - lh) / 2, bw, {0xff, 0xff, 0xff, 255}, true);
             y += bh + bh / 4;
         }
         // The hint where the buttons leave room for it.
-        if (y + TTF_FontHeight(text_) < h_ - h_ / 12)
+        if (y + TTF_GetFontHeight(text_) < h_ - h_ / 12)
             text(text_, scr_.locked ? "A: select    or tap" : "A: select    B: quit    or tap", margin, h_ - h_ / 12, col,
                  {0x80, 0x8a, 0x99, 255}, true);
         SDL_RenderPresent(ren_);

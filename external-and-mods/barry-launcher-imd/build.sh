@@ -20,7 +20,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cp "$HERE/barry_launcher_imd.c" "$work/"
 run() {
-  bwrap --bind "$R" / --bind "$work" /build --dev /dev --proc /proc --tmpfs /tmp \
+  bwrap --bind "$R" / --bind "$work" /build --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /tmp \
     --unshare-pid --die-with-parent --chdir /build --setenv PATH /usr/bin "$@"
 }
 run wayland-scanner client-header "$XML" input-method-unstable-v1-client-protocol.h

@@ -64,8 +64,8 @@ already_installed() {
       ;;
     ark|kcalc|gwenview|okular|filelight|kate)
       [[ -x "$R/usr/bin/$name" ]] || return 1
-      # ALARM Gear 26.08 is Qt 6.11 — treat as missing so we rebuild 26.04.2.
-      strings "$R/usr/bin/$name" 2>/dev/null | grep 'Qt_6\.11' >/dev/null && return 1
+      # ALARM Gear runs ahead of the Frame's Qt: treat as missing so we rebuild 26.04.2.
+      "$SCRIPT_DIR/needs-newer-qt.sh" "$R" "$R/usr/bin/$name" >/dev/null && return 1
       return 0
       ;;
   esac
@@ -203,10 +203,10 @@ install_pkg() {
   else
     tar -C "$dest" -xf "$WORKDIR/$file"
   fi
-  # Frame Qt is 6.8.0. ALARM Gear 26.08 is linked against Qt_6.11.
-  if find "$dest" -type f \( -name '*.so*' -o -perm -111 \) 2>/dev/null \
-      | xargs -r strings 2>/dev/null | grep 'Qt_6\.11' >/dev/null; then
-    warn "skip $name ($file needs Qt_6.11; this image has Qt 6.8)"
+  # ALARM Gear is linked against a newer Qt than the Frame's (6.8, then 6.10).
+  local newer
+  if newer="$("$SCRIPT_DIR/needs-newer-qt.sh" "$R" "$dest")"; then
+    warn "skip $name ($file needs $newer)"
     return 1
   fi
   for d in usr etc opt; do

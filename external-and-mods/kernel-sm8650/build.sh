@@ -29,12 +29,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT_ROOT="$(cd "${HERE}/../.." && pwd)"
 
 SOC="${SOC:-sm8650}"
-# Linux 7.3 with Retroid Pocket's own mainline series first (retroid/, see its
+# Linux 7.3.7 with Retroid Pocket's own mainline series first (retroid/, see its
 # README), then ROCKNIX's released 7.2 recipe (tag 20260901; ROCKNIX has no
 # 7.3 recipe yet) and our patches. 7.x is built with GCC 15 (see below).
-# The previous kernel: KVER=7.2.8 (no Retroid series), and before that
-# KVER=7.1.2 ROCKNIX_REF=20260801 for SM8650.
-_kver=7.3 _rocknix_ref=20260901
+# 7.3.7 over 7.3: the 7.3.4 and 7.3.6 UFS timeout/abort and auto-hibern8
+# error fixes (the Retroid Pocket Duo's UFS dying early at boot), gcc-eliza
+# runtime PM and the a6xx GMU rail votes.
+# The previous kernels: KVER=7.3, KVER=7.2.8 (no Retroid series), and before
+# that KVER=7.1.2 ROCKNIX_REF=20260801 for SM8650.
+_kver=7.3.7 _rocknix_ref=20260901
 KVER="${KVER:-$_kver}"
 # Kernel series (7.3 for both 7.3 and 7.3.y).
 KSERIES="$(echo "$KVER" | cut -d. -f1-2)"

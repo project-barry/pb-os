@@ -69,7 +69,9 @@ snap() {
   sync
 }
 
+boot_ok=0
 if [ -n "$bootdev" ] && mount -t vfat "$bootdev" /boot; then
+  boot_ok=1
   n=0
   while [ "$n" -lt "$extra" ]; do snap "snapshot $n"; sleep 4; n=$((n + 1)); done
 fi
@@ -97,6 +99,36 @@ if [ -n "$rootdev" ] && mount -t ext4 -o rw "$rootdev" /newroot; then
   umount /boot 2>/dev/null
   exec switch_root /newroot /sbin/init
 fi
-snap "FAILED to mount root ($rootdev)"
-echo "root mount failed; see bootlog.txt on the FAT partition"
+# The root did not mount. When the boot partition is on the same disk (UFS), it
+# usually failed too and bootlog.txt is lost, so also keep the log on the
+# microSD card (first partition the kernel can mount: FAT or ext4; exFAT is a
+# module and not available here) and show the storage lines on screen, so a
+# photo of the screen is enough.
+fail_log() {
+  echo "=== FAILED to mount root ($rootdev)  uptime $(cat /proc/uptime)"
+  echo "--- cmdline"; cat /proc/cmdline
+  echo "--- partitions"; cat /proc/partitions
+  echo "--- dmesg"; dmesg
+}
+saved=""
+[ "$boot_ok" = 1 ] && snap "FAILED to mount root ($rootdev)" && saved="bootlog.txt on the boot partition"
+mkdir -p /sdcard
+for p in /sys/class/block/mmcblk*p1; do
+  [ -e "$p" ] || continue
+  d="/dev/$(basename "$p")"
+  [ "$d" = "$bootdev" ] && [ "$boot_ok" = 1 ] && break
+  mount "$d" /sdcard 2>/dev/null || continue
+  n=1
+  while [ -e "/sdcard/pbos-bootfail-$n.txt" ] && [ "$n" -lt 99 ]; do n=$((n + 1)); done
+  fail_log > "/sdcard/pbos-bootfail-$n.txt" 2>&1 && sync && \
+    saved="${saved:+$saved and }pbos-bootfail-$n.txt on the microSD card"
+  umount /sdcard 2>/dev/null
+  break
+done
+echo
+echo "root mount failed; storage messages from this boot:"
+dmesg | grep -iE "ufs|scsi|sd[a-z]|i/o error|blk_update|mmc" | tail -n 20
+echo
+echo "log saved: ${saved:-nowhere (no usable boot partition or microSD card)}"
+echo "take a photo of this screen, then hold power to restart"
 exec sh

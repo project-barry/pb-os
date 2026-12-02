@@ -121,8 +121,8 @@ export DEVICE
 
 # Base: the Steam Frame's stable channel (what atomupd offers on "stable").
 # Other channels drop the prefix: deckard-<build>-<version> (e.g. main 0.5.0).
-STEAMOS_BUILD="${STEAMOS_BUILD:-20261022.6150929}"
-STEAMOS_VERSION="${STEAMOS_VERSION:-0.4.5}"
+STEAMOS_BUILD="${STEAMOS_BUILD:-20261201.6121205}"
+STEAMOS_VERSION="${STEAMOS_VERSION:-0.5.11}"
 STEAMOS_CHANNEL="${STEAMOS_CHANNEL-stable}"
 STEAMOS_BUNDLE="deckard-${STEAMOS_CHANNEL:+${STEAMOS_CHANNEL}-}${STEAMOS_BUILD}-${STEAMOS_VERSION}"
 STEAMOS_URL="https://steamdeck-images.steamos.cloud/vr/${STEAMOS_BUILD}"
@@ -170,12 +170,12 @@ apply_mods() {
 
 build_box64() {
   if [[ -x "${R}/usr/local/bin/box64" ]] \
-      && ! strings "${R}/usr/local/bin/box64" | grep -q 'GLIBC_2\.43'; then
+      && ! "${SCRIPTS}/needs-newer-glibc.sh" "${R}" "${R}/usr/local/bin/box64" >/dev/null; then
     log "Box64 already in rootfs (Frame glibc) — skip rebuild"
     return 0
   fi
   if [[ "$SKIP_BOX64" -eq 1 ]]; then
-    die "Box64 missing or needs GLIBC_2.43, and --skip-box64 is set"
+    die "Box64 missing or needs a newer glibc than the rootfs, and --skip-box64 is set"
   fi
   if [[ ! -d "${BOX64_SRC}/.git" && ! -f "${BOX64_SRC}/CMakeLists.txt" ]]; then
     log "Fetching ptitSeb/box64 at ${BOX64_COMMIT}"

@@ -33,7 +33,7 @@ run() {
   bwrap --bind "$R" / \
     --bind /tmp /tmp \
     --bind "$SRC" /src/dpl \
-    --dev /dev --proc /proc --tmpfs /run \
+    --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /run \
     --unshare-pid --die-with-parent --chdir /src/dpl \
     "$@"
 }

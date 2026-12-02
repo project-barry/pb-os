@@ -19,7 +19,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 # bottompanel.h: where a touch is on the bottom screen, shared with Barry.Input.
 cp "$HERE/barry_launcher_keyd.cpp" "$HERE/../barry-launcher-input/bottompanel.h" "$work/"
-bwrap --bind "$R" / --bind "$work" /build --dev /dev --proc /proc --tmpfs /tmp \
+bwrap --bind "$R" / --bind "$work" /build --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /tmp \
   --unshare-pid --die-with-parent --chdir /build --setenv PATH /usr/bin \
   sh -c 'g++ -std=c++17 -O2 -Wall -Wextra -Werror -o barry_launcher_keyd barry_launcher_keyd.cpp \
     $(pkg-config --cflags --libs atspi-2 gio-unix-2.0 gudev-1.0 json-glib-1.0)'

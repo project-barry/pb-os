@@ -68,7 +68,7 @@ mkdir -p "$BUILD/dest/usr/lib/pbos-mtp"
 run() {
   bwrap --bind "$OVL/root" / \
     --bind "$CLONE" /mnt/src \
-    --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp \
+    --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /run --tmpfs /tmp \
     --unshare-pid --die-with-parent --chdir /mnt/src \
     --setenv PATH /usr/bin --setenv HOME /tmp \
     "$@"
@@ -87,8 +87,8 @@ grep -q -- '-DCONFIG_USB_SS_SUPPORT=1' "$BUILD/make.log" \
 [[ -x "$CLONE/umtprd" ]] || die "no umtprd"
 run strip --strip-unneeded /mnt/src/umtprd
 install -m0755 "$CLONE/umtprd" "$BUILD/dest/usr/lib/pbos-mtp/umtprd"
-if find "$BUILD/dest" -type f -exec strings {} + 2>/dev/null | grep -q 'GLIBC_2\.4[0-9]'; then
-  die "umtprd links against a newer glibc than the Frame"
+if newer="$("$SCRIPT_DIR/needs-newer-glibc.sh" "$R" "$BUILD/dest")"; then
+  die "umtprd links against a newer glibc than the rootfs: $newer"
 fi
 printf '%s\n' "$stamp" > "$BUILD/stamp"
 log "OK: $BUILD/dest"

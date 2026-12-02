@@ -180,11 +180,16 @@ install_file "$OVL/usr/bin/pbos-game-launch" "$R/usr/bin/pbos-game-launch" 0755
 install_file "$OVL/usr/bin/pbos-emulator-settings" "$R/usr/bin/pbos-emulator-settings" 0755
 # Problem reports (PB-OS Quick Access: System > Report a Problem).
 install_file "$OVL/usr/bin/pbos-report" "$R/usr/bin/pbos-report" 0755
+# The in-rootfs builds below (sound check, pbos-qamd, platformd, boostd,
+# motion, Barry.Input) mount the rootfs read-only with their work dir at
+# /build, so the mount point must exist; on the 0.4.5 layer an earlier
+# writable build had made it.
+mkdir -p "$R/build"
 # PB-OS Sound Check (temporary, until the Thor sound dropout is found): the
 # app, built here against the rootfs, and its Steam art (pbos-default-shortcuts
 # adds it to Steam).
 "${ROOT}/external-and-mods/pbos-sound-check/build.sh" "$R" "$R/usr/lib/pbos-sound-check/pbos-sound-check" \
-  || die "cannot build pbos-sound-check (the rootfs needs g++ and the SDL2 and SDL2_ttf headers)"
+  || die "cannot build pbos-sound-check (the rootfs needs g++ and the SDL3 and SDL3_ttf headers)"
 for f in "$MOD"/pbos-sound-check/art/*.png; do
   install_file "$f" "$R/usr/share/pb-os/sound-check/$(basename "$f")" 0644
 done
@@ -362,7 +367,8 @@ for u in steamvr-program-ble.service steamvr-v4l2loopback.service \
          adbd.service adbd-post.service usb-gadget.service usb-gadget.target \
          usb-ncm-gadget@.service usb-ncm-dnsmasq@.service \
          steamos-boot.service efi.mount esp.mount systemd-repart.service \
-         firewalld.service atomupd.service steamos-log-submitter.service; do
+         firewalld.service atomupd.service steamos-log-submitter.service \
+         swapfile.service home-swapfile.swap; do
   # Frame USB-gadget/ADB/power-monitor: no such hardware here. They crash-loop
   # (1000+ restarts/night) and adbd-post polls ffs.adb/ready at 10 Hz forever,
   # which keeps the SoC out of deep idle and burned battery in standby.
@@ -385,6 +391,9 @@ for u in steamvr-program-ble.service steamvr-v4l2loopback.service \
   # steamos-log-submitter: uploads crash dumps, journals and GPU reports to
   # Valve's telemetry. PB-OS sends nothing to Valve; the dumps it would queue
   # stay local in /var/lib/steamos-log-submitter/pending.
+  # swapfile + home-swapfile.swap (SteamOS 0.5.11): a 1 GiB /home/swapfile at
+  # every boot. PB-OS swaps to zram (below); the file only takes space on the
+  # card or internal storage.
   ln -sfn /dev/null "$R/etc/systemd/system/${u}"
 done
 
@@ -912,9 +921,9 @@ if [[ "$SOC" != sm8650 ]]; then
     || die "cannot build barry_launcher_keyd (the rootfs needs g++, pkg-config and the AT-SPI, GUdev and JSON-GLib headers)"
   # The quick settings' Record button: the top screen's PipeWire stream to
   # an MP4 through the hardware encoder, built against the rootfs's
-  # PipeWire and GStreamer.
+  # PipeWire and FFmpeg.
   "${ROOT}/external-and-mods/barry-capture/build.sh" "$R" "$R/usr/lib/barry_launcher/barry_capture" \
-    || die "cannot build barry_capture (the rootfs needs gcc, pkg-config and the PipeWire and GStreamer headers)"
+    || die "cannot build barry_capture (the rootfs needs gcc, pkg-config and the PipeWire and FFmpeg headers)"
   # Barry.Input: the keyboards and trackpad, a QML module the shell's QML
   # calls straight into (uinput, XTest, the input method), built here
   # against the rootfs's Qt.
@@ -1497,25 +1506,14 @@ elif [[ -f "$R/usr/lib/firefox/distribution/policies.json" ]] \
   rm -rf "$R/usr/lib/firefox" "$R/usr/bin/firefox" "$R/usr/share/applications/firefox.desktop"
 fi
 if [[ ! -f "$R/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_kscreen.so" ]]; then
-  log "== official Plasma kscreen 6.2.5 KCM"
-  "${SCRIPT_DIR}/build-kscreen-6.2.5.sh" "$R" \
-    || die "kscreen 6.2.5 is required (Display Configuration)"
+  log "== official Plasma kscreen 6.6.2 KCM"
+  "${SCRIPT_DIR}/build-kscreen-6.6.2.sh" "$R" \
+    || die "kscreen 6.6.2 is required (Display Configuration)"
 fi
-# KWin 6.2.5 + Valve's Xwayland libei-socket patches: no "requested access to
-# input devices" prompt in Desktop Mode (pb-os #6). Cached in $WORK/kwin-pbos;
-# skips itself once the base ships KWin >= 6.4 (external-and-mods/kwin-pbos).
-# The script is cheap when its cache and the rootfs stamp are current.
-log "== KWin 6.2.5 without the Xwayland input prompt"
-"${SCRIPT_DIR}/build-kwin-6.2.5.sh" "$R" \
-  || die "kwin 6.2.5 rebuild failed (Desktop Mode input prompt)"
-if [[ ! -f "$R/usr/lib/qt6/plugins/plasma/kcms/systemsettings_qwidgets/kcm_networkmanagement.so" ]]; then
-  log "== KF6 NetworkManagerQt 6.14 (plasma-nm needs >= 6.5)"
-  "${SCRIPT_DIR}/build-kf6-nm-qt-6.14.sh" "$R" \
-    || die "networkmanager-qt 6.14 is required"
-  log "== official Plasma plasma-nm 6.2.5 (Network Manager)"
-  "${SCRIPT_DIR}/build-plasma-nm-6.2.5.sh" "$R" \
-    || die "plasma-nm 6.2.5 is required (Network Manager)"
-fi
+# Network Manager (Wi-Fi settings page and panel applet): the base's
+# plasma-nm 6.6 with networkmanager-qt 6.23 since SteamOS 0.5.11.
+[[ -f "$R/usr/lib/qt6/plugins/plasma/kcms/systemsettings_qwidgets/kcm_networkmanagement.so" ]] \
+  || die "the base has no plasma-nm (Network Manager settings)"
 if [[ ! -x "$R/usr/bin/plasma-keyboard" ]]; then
   # Optional Desktop Mode touch keyboard (Settings > Virtual Keyboard); not
   # the default, see install-vendor-apps.sh. The Thor's Barry switch uses it.
@@ -1523,15 +1521,16 @@ if [[ ! -x "$R/usr/bin/plasma-keyboard" ]]; then
   "${SCRIPT_DIR}/build-plasma-keyboard.sh" "$R" \
     || die "plasma-keyboard is required (Desktop Mode touch keyboard)"
 fi
-# extras skip ALARM Gear (Qt_6.11). Build official 26.04.2 for Qt 6.8.
+# extras skip ALARM Gear (built for a newer Qt than the Frame's). Build
+# official 26.04.2 against the rootfs's Qt.
 needs_gear_qt68() {
   local bin="$R/usr/bin/$1"
   [[ ! -x "$bin" ]] && return 0
-  strings "$bin" 2>/dev/null | grep 'Qt_6\.11' >/dev/null
+  "${SCRIPT_DIR}/needs-newer-qt.sh" "$R" "$bin" >/dev/null
 }
 for _gear in ark kcalc filelight gwenview okular; do
   if needs_gear_qt68 "$_gear"; then
-    log "== official ${_gear} 26.04.2 for Qt 6.8"
+    log "== official ${_gear} 26.04.2 for the rootfs's Qt"
     "${SCRIPT_DIR}/build-kde-gear-26.04.2.sh" "$R" "$_gear" \
       || die "required desktop app ${_gear} build failed"
   fi

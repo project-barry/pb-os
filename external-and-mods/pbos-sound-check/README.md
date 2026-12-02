@@ -133,7 +133,7 @@ writes it into the image from the build host's `/work/pbos-report-url`
 
 | Path | Installed as |
 |---|---|
-| `main.cpp`, `build.sh` | `/usr/lib/pbos-sound-check/pbos-sound-check` (SDL2, SDL2_ttf, Noto Sans; built in the rootfs by `apply-overlays.sh`) |
+| `main.cpp`, `build.sh` | `/usr/lib/pbos-sound-check/pbos-sound-check` (SDL3, SDL3_ttf, Noto Sans; built in the rootfs by `apply-overlays.sh`) |
 | `art/*.png`, `make-art.py` | `/usr/share/pb-os/sound-check/`: Steam's library art and icon, copied into each account's grid folder |
 
 `pbos-sound-check --scrub FILE` prints the copy that would be sent for a

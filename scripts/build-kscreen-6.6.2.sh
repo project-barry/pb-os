@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Build official KDE kscreen 6.2.5 (Plasma Display Configuration KCM)
-# inside the Frame rootfs via bubblewrap so gcc/Qt match glibc 2.39.
+# Build official KDE kscreen 6.6.2 (Plasma Display Configuration KCM)
+# inside the Frame rootfs via bubblewrap, against the base libkscreen 6.6.2.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 R="${1:-${ROOT}/rootfs}"
 R="$(cd "$R" && pwd)"
-SRC_TGZ="${KSCREEN_TGZ:-/tmp/kscreen-src/kscreen-6.2.5.tar.xz}"
-SRC="${KSCREEN_SRC:-/tmp/kscreen-src/kscreen-6.2.5}"
-BUILD="${KSCREEN_BUILD:-/tmp/kscreen-build-6.2.5}"
+SRC_TGZ="${KSCREEN_TGZ:-/tmp/kscreen-src/kscreen-6.6.2.tar.xz}"
+SRC="${KSCREEN_SRC:-/tmp/kscreen-src/kscreen-6.6.2}"
+BUILD="${KSCREEN_BUILD:-/tmp/kscreen-build-6.6.2}"
 
 mkdir -p /tmp/kscreen-src
 if [[ ! -f "$SRC/CMakeLists.txt" ]]; then
   if [[ ! -f "$SRC_TGZ" ]]; then
     curl -fsSL --max-time 120 -o "$SRC_TGZ" \
-      "https://download.kde.org/stable/plasma/6.2.5/kscreen-6.2.5.tar.xz"
+      "https://download.kde.org/stable/plasma/6.6.2/kscreen-6.6.2.tar.xz"
   fi
   tar -xJf "$SRC_TGZ" -C /tmp/kscreen-src
 fi
@@ -28,7 +28,7 @@ command -v bwrap >/dev/null 2>&1 || {
   exit 1
 }
 
-# Plasma 6.2.5 needs ECM >= 6.5; the Frame base ships 6.1.0 or none.
+# The Frame base ships no ECM (extra-cmake-modules).
 "${SCRIPT_DIR}/install-ecm.sh" "$R"
 [[ -f "$R/usr/share/ECM/cmake/ECMConfig.cmake" ]] || {
   echo "ERROR: ECM still missing after install" >&2
@@ -42,7 +42,7 @@ run_in_rootfs() {
   bwrap --bind "$R" / \
     --bind /tmp /tmp \
     --dev /dev \
-    --proc /proc \
+    --proc /proc --ro-bind /sys /sys \
     --tmpfs /run \
     --unshare-pid \
     --die-with-parent \
@@ -61,4 +61,4 @@ run_in_rootfs /usr/bin/cmake --build "$BUILD" -j"$(nproc)"
 run_in_rootfs /usr/bin/cmake --install "$BUILD"
 [[ -f "$R/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_kscreen.so" ]] \
   || { echo "ERROR: kcm_kscreen.so missing after install" >&2; exit 1; }
-echo "OK: installed official kscreen 6.2.5 into $R"
+echo "OK: installed official kscreen 6.6.2 into $R"

@@ -18,24 +18,33 @@ qcom_ipcc.deep_wake. Only on the SoCs 0504 masks (SM8550/SM8750).
 
 Retroid Pocket Nova 2026-10-11: charger plugged in during deep sleep woke
 it ("deep sleep woken by client 3 signal 0", LPASS GLINK).
+
+Rebased onto Linux 7.3.7, where stable dropped the probe's
+mbox_controller_unregister() (the mailbox is devm-registered) with the
+err_req_irq label, and the unbalanced disable_irq_wake() in remove().
+err_req_irq comes back holding only this patch's
+wakeup_source_unregister(), and a devm_request_irq() failure goes there
+again so the wakeup source is not leaked; remove() keeps stable's form.
+Wake handling unchanged: the driver never calls enable_irq_wake(), the
+doorbell wakes through IRQF_NO_SUSPEND and the syscore arming.
 ---
 --- a/drivers/mailbox/qcom-ipcc.c
 +++ b/drivers/mailbox/qcom-ipcc.c
-@@ -11,7 +11,9 @@
+@@ -11,8 +11,10 @@
  #include <linux/module.h>
  #include <linux/of.h>
  #include <linux/platform_device.h>
 +#include <linux/pm_wakeup.h>
+ #include <linux/spinlock.h>
  #include <linux/suspend.h>
 +#include <linux/syscore_ops.h>
  
  #include <dt-bindings/mailbox/qcom-ipcc.h>
  
-@@ -29,6 +31,21 @@
- #define IPCC_CLIENT_ID_MASK		GENMASK(31, 16)
+@@ -31,6 +33,21 @@
  
  #define IPCC_NO_PENDING_IRQ		GENMASK(31, 0)
-+
+ 
 +/*
 + * A charger plugged in while the system is in deep sleep reaches Linux as
 + * an ADSP doorbell (pmic_glink). On SM8550 the summary irq is masked across
@@ -50,10 +59,11 @@ it ("deep sleep woken by client 3 signal 0", LPASS GLINK).
 +static bool deep_wake = true;
 +module_param(deep_wake, bool, 0644);
 +MODULE_PARM_DESC(deep_wake, "SM8550/SM8750: an ADSP doorbell wakes suspend-to-RAM");
- 
++
  /**
   * struct qcom_ipcc_chan_info - Per-mailbox-channel info
-@@ -51,6 +68,12 @@
+  * @client_id:	The client-id to which the interrupt has to be triggered
+@@ -52,6 +69,12 @@ struct qcom_ipcc_chan_info {
   * @num_chans:		Number of @chans elements
   * @irq:		Summary irq
   * @mask_on_s2ram:	Mask the summary irq across suspend-to-RAM
@@ -66,7 +76,7 @@ it ("deep sleep woken by client 3 signal 0", LPASS GLINK).
   */
  struct qcom_ipcc {
  	struct device *dev;
-@@ -62,6 +85,12 @@
+@@ -63,6 +86,12 @@ struct qcom_ipcc {
  	int num_chans;
  	int irq;
  	bool mask_on_s2ram;
@@ -79,7 +89,7 @@ it ("deep sleep woken by client 3 signal 0", LPASS GLINK).
  };
  
  static inline struct qcom_ipcc *to_qcom_ipcc(struct mbox_controller *mbox)
-@@ -273,28 +302,91 @@
+@@ -279,8 +308,23 @@ static int qcom_ipcc_suspend_late(struct device *dev)
  {
  	struct qcom_ipcc *ipcc = dev_get_drvdata(dev);
  
@@ -88,10 +98,10 @@ it ("deep sleep woken by client 3 signal 0", LPASS GLINK).
  		disable_irq(ipcc->irq);
 +		ipcc->masked = true;
 +	}
- 
- 	return 0;
- }
- 
++
++	return 0;
++}
++
 +/* After the entry: doorbells are serviced again (as in s2idle). */
 +static int qcom_ipcc_suspend_noirq(struct device *dev)
 +{
@@ -101,11 +111,10 @@ it ("deep sleep woken by client 3 signal 0", LPASS GLINK).
 +		ipcc->masked = false;
 +		enable_irq(ipcc->irq);
 +	}
-+
-+	return 0;
-+}
-+
- static int qcom_ipcc_resume_early(struct device *dev)
+ 
+ 	return 0;
+ }
+@@ -289,18 +333,66 @@ static int qcom_ipcc_resume_early(struct device *dev)
  {
  	struct qcom_ipcc *ipcc = dev_get_drvdata(dev);
  
@@ -173,7 +182,7 @@ it ("deep sleep woken by client 3 signal 0", LPASS GLINK).
  	hwirq = readl(ipcc->base + IPCC_REG_RECV_ID);
  	if (hwirq == IPCC_NO_PENDING_IRQ)
  		return 0;
-@@ -362,9 +454,18 @@
+@@ -368,19 +460,32 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
  	 * A lazy disable leaves the GIC enable bit set, and a doorbell on the
  	 * still-powered GIC then wakes suspend-to-RAM despite the masking.
  	 */
@@ -193,8 +202,9 @@ it ("deep sleep woken by client 3 signal 0", LPASS GLINK).
  	ret = devm_request_irq(&pdev->dev, ipcc->irq, qcom_ipcc_irq_fn,
  			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND |
  			       IRQF_NO_THREAD, name, ipcc);
-@@ -374,10 +475,13 @@
- 	}
+ 	if (ret < 0)
+-		goto err_mbox;
++		goto err_req_irq;
  
  	platform_set_drvdata(pdev, ipcc);
 +	if (ipcc->mask_on_s2ram)
@@ -202,22 +212,22 @@ it ("deep sleep woken by client 3 signal 0", LPASS GLINK).
  
  	return 0;
  
- err_req_irq:
++err_req_irq:
 +	wakeup_source_unregister(ipcc->ws);
- 	if (ipcc->num_chans)
- 		mbox_controller_unregister(&ipcc->mbox);
  err_mbox:
-@@ -390,6 +494,9 @@
+ 	irq_domain_remove(ipcc->irq_domain);
+ 
+@@ -391,6 +496,9 @@ static void qcom_ipcc_remove(struct platform_device *pdev)
  {
  	struct qcom_ipcc *ipcc = platform_get_drvdata(pdev);
  
 +	if (ipcc->mask_on_s2ram)
 +		unregister_syscore(&ipcc->syscore);
 +	wakeup_source_unregister(ipcc->ws);
- 	disable_irq_wake(ipcc->irq);
  	irq_domain_remove(ipcc->irq_domain);
  }
-@@ -402,7 +509,7 @@
+ 
+@@ -402,7 +510,7 @@ MODULE_DEVICE_TABLE(of, qcom_ipcc_of_match);
  
  static const struct dev_pm_ops qcom_ipcc_dev_pm_ops = {
  	LATE_SYSTEM_SLEEP_PM_OPS(qcom_ipcc_suspend_late, qcom_ipcc_resume_early)

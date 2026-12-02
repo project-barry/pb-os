@@ -10,9 +10,11 @@ NAME="${2:-}"
   exit 1
 }
 R="$(cd "$R" && pwd)"
-# 26.04.2 wants Poppler >= 24.08; Frame only has 24.03.0.
+# Okular 26.04.2 wants Poppler >= 24.08: SteamOS 0.4.5 had 24.03.0 (Okular
+# 24.12.3 was built then), 0.5.11 has 26.02, and 24.12.3 does not build
+# against Qt 6.10 (Qt6::GuiPrivate).
 VER="26.04.2"
-[[ "$NAME" == okular ]] && VER="${OKULAR_VER:-24.12.3}"
+[[ "$NAME" == okular ]] && VER="${OKULAR_VER:-26.04.2}"
 SRC_TGZ="/tmp/kde-gear-src/${NAME}-${VER}.tar.xz"
 SRC_DIR="/tmp/kde-gear-src/${NAME}-${VER}"
 BUILD="/tmp/kde-gear-build/${NAME}-${VER}"
@@ -54,7 +56,7 @@ mkdir -p "$BUILD"
 
 run() {
   bwrap --bind "$R" / \
-    --bind /tmp /tmp --dev /dev --proc /proc --tmpfs /run \
+    --bind /tmp /tmp --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /run \
     --unshare-pid --die-with-parent --chdir /tmp \
     "$@"
 }
@@ -85,9 +87,10 @@ fi
 CMAKE_EXTRA=()
 # Annotation tools need kImageAnnotator (not on Frame). Viewer still works.
 [[ "$NAME" == gwenview ]] && CMAKE_EXTRA+=(-DGWENVIEW_IMAGEANNOTATOR=OFF)
-# Docs/PS/DjVu are optional; PDF stays required.
+# Docs/PS/DjVu are optional; PDF stays required. Phonon (sound and video
+# inside documents) is gone from SteamOS 0.5.11.
 [[ "$NAME" == okular ]] && CMAKE_EXTRA+=(
-  -DFORCE_NOT_REQUIRED_DEPENDENCIES="KF6DocTools;LibSpectre;DjVuLibre;QMobipocket6"
+  -DFORCE_NOT_REQUIRED_DEPENDENCIES="KF6DocTools;LibSpectre;DjVuLibre;QMobipocket6;Phonon4Qt6"
 )
 
 echo "==> cmake ${NAME} ${VER}"

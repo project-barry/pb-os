@@ -19,7 +19,7 @@ trap 'rm -rf "$work"' EXIT
 cp "$HERE/boostd.cpp" "$QAM"/{loop,util,json}.{cpp,h} "$work/"
 run() {
   # Read-only: the build writes nothing into the rootfs.
-  bwrap --ro-bind "$R" / --bind "$work" /build --dev /dev --proc /proc --tmpfs /tmp \
+  bwrap --ro-bind "$R" / --bind "$work" /build --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /tmp \
     --unshare-pid --die-with-parent --chdir /build --setenv PATH /usr/bin "$@"
 }
 run g++ -std=c++20 -O2 -g0 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-protector-strong -Wall -Wextra -Werror -fno-plt -pthread \

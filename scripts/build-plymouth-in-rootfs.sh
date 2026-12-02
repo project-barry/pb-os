@@ -76,7 +76,7 @@ mkdir -p "$BUILD"
 run() {
   bwrap --bind "$OVL/root" / \
     --bind "$CLONE" /mnt/src --bind "$BUILD" /mnt/build --bind "$MESON" /opt/meson \
-    --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp \
+    --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /run --tmpfs /tmp \
     --unshare-pid --die-with-parent --chdir /mnt/src \
     --setenv PATH /usr/bin --setenv HOME /tmp \
     "$@"
@@ -118,8 +118,8 @@ for p in "$d"/usr/lib/plymouth/*.so; do
 done
 rm -f "$d"/usr/lib/plymouth/renderers/x11.so "$d"/usr/lib/*.a
 run sh -c 'strip --strip-unneeded /mnt/build/dest/usr/bin/plymouth /mnt/build/dest/usr/bin/plymouthd /mnt/build/dest/usr/lib/libply*.so.*.* /mnt/build/dest/usr/lib/plymouth/*.so /mnt/build/dest/usr/lib/plymouth/renderers/*.so'
-if find "$d" -type f -exec strings {} + 2>/dev/null | grep -q 'GLIBC_2\.4[0-9]'; then
-  die "plymouth links against a newer glibc than the Frame"
+if newer="$("$SCRIPT_DIR/needs-newer-glibc.sh" "$R" "$d")"; then
+  die "plymouth links against a newer glibc than the rootfs: $newer"
 fi
 printf '%s\n' "$stamp" > "$BUILD/stamp"
 log "OK: $BUILD/dest"

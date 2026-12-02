@@ -26,7 +26,7 @@ mkdir -p "$BUILD"
 run() {
   bwrap --bind "$R" / \
     --bind /tmp /tmp \
-    --dev /dev --proc /proc --tmpfs /run \
+    --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /run \
     --unshare-pid --die-with-parent --chdir /tmp \
     "$@"
 }

@@ -45,7 +45,7 @@ grep -q "^libhexagonrpc = library(" "$work/hexagonrpc/libhexagonrpc/meson.build"
   || { echo "cannot make libhexagonrpc static" >&2; exit 1; }
 cp "$HERE"/daemon/*.cpp "$work/"
 run() {
-  bwrap --ro-bind "$R" / --bind "$work" /build --dev /dev --proc /proc --tmpfs /tmp \
+  bwrap --ro-bind "$R" / --bind "$work" /build --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /tmp \
     --unshare-pid --die-with-parent --chdir /build --setenv PATH /usr/bin "$@"
 }
 run meson setup --buildtype=release --default-library=static -Dhexagonrpcd_verbose=false \

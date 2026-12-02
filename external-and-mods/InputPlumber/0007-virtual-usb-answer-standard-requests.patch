@@ -1,0 +1,3401 @@
+virtual-usb-rs 5c4c551 (public domain), vendored under deps/ with one fix: the virtual
+Steam Deck controller answers GetConfiguration, GetInterface, endpoint GetStatus and
+ClearFeature(ENDPOINT_HALT), and stalls every other unsupported standard request
+(including unknown descriptor types and indexes) instead of returning an error or
+panicking, which dropped the device.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 7ee8341..23b5ec4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2720,7 +2720,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+ [[package]]
+ name = "virtual-usb"
+ version = "0.1.0"
+-source = "git+https://github.com/ShadowBlip/virtual-usb-rs.git?rev=5c4c551a23b56f627a36d6775a5876c174be9eb3#5c4c551a23b56f627a36d6775a5876c174be9eb3"
+ dependencies = [
+  "libudev",
+  "packed_struct",
+diff --git a/Cargo.toml b/Cargo.toml
+index 10d55c3..980cda0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -151,3 +151,6 @@ debug = false
+ strip = true
+ lto = true
+ codegen-units = 1
++
++[patch."https://github.com/ShadowBlip/virtual-usb-rs.git"]
++virtual-usb = { path = "deps/virtual-usb-rs" }
+diff --git a/deps/virtual-usb-rs/Cargo.toml b/deps/virtual-usb-rs/Cargo.toml
+new file mode 100644
+index 0000000..26fd6be
+--- /dev/null
++++ b/deps/virtual-usb-rs/Cargo.toml
+@@ -0,0 +1,16 @@
++[package]
++name = "virtual-usb"
++version = "0.1.0"
++edition = "2021"
++
++# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
++
++[dependencies]
++libudev = "0.3.0"
++log = { version = "0.4.22", optional = true }
++packed_struct = "0.10.1"
++simple_logger = "5.0.0"
++socketpair = "0.19.4"
++
++[features]
++log = ["dep:log"]
+diff --git a/deps/virtual-usb-rs/README.md b/deps/virtual-usb-rs/README.md
+new file mode 100644
+index 0000000..f3b4c41
+--- /dev/null
++++ b/deps/virtual-usb-rs/README.md
+@@ -0,0 +1,47 @@
++# virtual-usb-rs
++
++Rust crate for emulating a USB device using the [vhci_hcd]("https://github.com/torvalds/linux/blob/master/drivers/usb/usbip/vhci_hcd.c")
++kernel module on Linux, allowing the creation of virtual USB devices that
++are visible to the system just like a real USB device is.
++
++## Usage
++
++### Creation
++
++To create a virtual USB device, instantiate a VirtualUSBDevice (supplying
++standard USB descriptors to the constructor), and call `start()`.
++
++To aid in creation of a new VirtualUSBDevice, the VirtualUSBDeviceBuilder can
++be used to correctly build a working USB device with the appropriate USB
++descriptors.
++
++### Handling Transfers
++
++To handle USB transfers, call `read()`. Before `read()` returns, VirtualUSBDevice
++will automatically handle standard USB requests (such as `GET_STATUS`,
++`GET_DESCRIPTOR`, `SET_CONFIGURATION` requests, and all IN transfers), and will
++only return from `read()` when there's an OUT transfer that it can't handle
++itself. The returned `Xfer` object represents the USB OUT transfer to be
++performed, and contains these fields:
++
++- `ep`: the transfer's endpoint
++- `setupReq`: the Setup packet
++- `data`: the payload data
++
++### Sending Data
++
++To write data to an IN endpoint, call `write()` with the endpoint and data.
++
++### Stopping
++
++To tear down the virtual USB device, call `stop()`.
++
++### Example
++
++Example implementations can be found in the [examples](examples) folder.
++
++## References
++
++This crate is heavily based off the great work of [davetoaster](https://github.com/davetoaster)
++and the [VirtualUSBDevice]("https://github.com/toasterllc/VirtualUSBDevice")
++project licensed under public domain.
+diff --git a/deps/virtual-usb-rs/src/lib.rs b/deps/virtual-usb-rs/src/lib.rs
+new file mode 100644
+index 0000000..f66a46e
+--- /dev/null
++++ b/deps/virtual-usb-rs/src/lib.rs
+@@ -0,0 +1,4 @@
++pub mod usb;
++pub mod usbip;
++pub mod vhci_hcd;
++pub mod virtual_usb;
+diff --git a/deps/virtual-usb-rs/src/usb.rs b/deps/virtual-usb-rs/src/usb.rs
+new file mode 100644
+index 0000000..72f5796
+--- /dev/null
++++ b/deps/virtual-usb-rs/src/usb.rs
+@@ -0,0 +1,1045 @@
++//! Reference:
++//! https://github.com/toasterllc/Toastbox/blob/d3b1770c6816eb648ee2e0a754c2dd9c3bd5342f/USB.h
++
++pub mod cdc;
++pub mod hid;
++
++use std::fmt::Display;
++
++use packed_struct::prelude::*;
++
++use self::hid::HidInterface;
++
++pub const ENDPOINT_MAX_COUNT_OUT: u8 = 16;
++pub const ENDPOINT_MAX_COUNT_IN: u8 = 16;
++pub const ENDPOINT_MAX_COUNT: u8 = 32;
++
++/// Request type (bRequest)
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum StandardRequest {
++    GetStatus = 0,
++    ClearFeature = 1,
++    _Reserved0 = 2,
++    SetFeature = 3,
++    _Reserved1 = 4,
++    SetAddress = 5,
++    GetDescriptor = 6,
++    SetDescriptor = 7,
++    GetConfiguration = 8,
++    SetConfiguration = 9,
++    GetInterface = 10,
++    SetInterface = 11,
++    SynchFrame = 12,
++}
++
++/// Request direction. This is always from the perspective of the host (i.e. host computer)
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum Direction {
++    Out = 0,
++    In = 1,
++}
++
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum Type {
++    Standard = 0,
++    Class = 1,
++    Vendor = 2,
++    Reserved = 3,
++}
++
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum Recipient {
++    Device = 0x00,
++    Interface = 0x01,
++    Endpoint = 0x02,
++    Other = 0x03,
++}
++
++// Configuration Characteristics
++pub const REMOTE_WAKEUP: u8 = 1 << 5;
++pub const SELF_POWERED: u8 = 1 << 6;
++
++/// Setup Request
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "8")]
++pub struct SetupRequest {
++    /// byte 0
++    #[packed_field(bits = "0", ty = "enum")]
++    pub bm_request_type_direction: Direction,
++    #[packed_field(bits = "1..=2", ty = "enum")]
++    pub bm_request_type_kind: Type,
++    #[packed_field(bits = "3..=7", ty = "enum")]
++    pub bm_request_type_recipient: Recipient,
++    // byte 1
++    #[packed_field(bytes = "1", ty = "enum")]
++    pub b_request: StandardRequest,
++    // byte 2-3
++    #[packed_field(bytes = "2..=3", endian = "lsb")]
++    pub w_value: Integer<u16, packed_bits::Bits<16>>,
++    // byte 4-5
++    #[packed_field(bytes = "4..=5", endian = "lsb")]
++    pub w_index: Integer<u16, packed_bits::Bits<16>>,
++    // byte 6-7
++    #[packed_field(bytes = "6..=7", endian = "lsb")]
++    pub w_length: Integer<u16, packed_bits::Bits<16>>,
++}
++
++impl SetupRequest {
++    /// Returns true if all fields are set to zero. Typically means that this
++    /// is an unused/dummy request for IN transfers.
++    pub fn is_empty(&self) -> bool {
++        self.bm_request_type_direction == Direction::Out
++            && self.bm_request_type_kind == Type::Standard
++            && self.bm_request_type_recipient == Recipient::Device
++            && self.b_request == StandardRequest::GetStatus
++            && self.w_value.to_primitive() == 0
++            && self.w_index.to_primitive() == 0
++            && self.w_length.to_primitive() == 0
++    }
++
++    /// Return the direction of the request. OUT requests (host -> device) are
++    /// requests where the host is sending data to the device. IN requests
++    /// (device -> host) are requests that ask for the device to send data
++    /// to the host.
++    pub fn direction(&self) -> Direction {
++        self.bm_request_type_direction
++    }
++
++    /// The type of the request
++    pub fn request_type(&self) -> Type {
++        self.bm_request_type_kind
++    }
++
++    /// Returns true if this is a standard USB request.
++    pub fn is_standard(&self) -> bool {
++        self.bm_request_type_kind == Type::Standard
++    }
++
++    /// Returns the recipient that this request is meant for.
++    pub fn recipient(&self) -> Recipient {
++        self.bm_request_type_recipient
++    }
++
++    /// The value of the request.
++    pub fn value(&self) -> u16 {
++        self.w_value.to_primitive()
++    }
++
++    /// The index of the request.
++    pub fn index(&self) -> u16 {
++        self.w_index.to_primitive()
++    }
++
++    /// The length of the request
++    pub fn length(&self) -> u16 {
++        self.w_length.to_primitive()
++    }
++}
++
++/// Descriptor type (bDescriptorType, wValue [high bytes])
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum DescriptorType {
++    Device = 1,
++    Configuration = 2,
++    String = 3,
++    Interface = 4,
++    Endpoint = 5,
++    DeviceQualifier = 6,
++    OtherSpeedConfiguration = 7,
++    InterfacePower = 8,
++    Debug = 0x0a,
++}
++
++/// Class code (assigned by the USB-IF).
++/// https://www.usb.org/defined-class-codes
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum DeviceClass {
++    UseInterface = 0x00,
++    Cdc = 0x02,
++    Hub = 0x09,
++    Billboard = 0x11,
++    Diagnostic = 0xdc,
++    Miscellaneous = 0xef,
++    VendorSpecific = 0xff,
++}
++
++/// The Device Descriptor is the root of the descriptor tree and contains basic
++/// device information. The unique numbers, idVendor and idProduct, identify the
++/// connected device. It is 18 bytes in size.
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "18")]
++pub struct DeviceDescriptor {
++    /// Size of this descriptor in bytes.
++    #[packed_field(bytes = "0")]
++    pub b_length: u8,
++    /// Device Descriptor Type = 1.
++    #[packed_field(bytes = "1")]
++    pub b_descriptor_type: u8,
++    /// USB Specification Release Number in Binary-Coded Decimal (i.e., 2.10 is 210h).
++    /// This field identifies the release of the USB Specification with which the
++    /// device and its descriptors are compliant.
++    #[packed_field(bytes = "2..=3", endian = "lsb")]
++    pub bcd_usb: Integer<u16, packed_bits::Bits<16>>,
++    /// Class code (assigned by the USB-IF).
++    /// https://www.usb.org/defined-class-codes
++    #[packed_field(bytes = "4")]
++    pub b_device_class: u8,
++    /// Subclass code (assigned by the USB-IF).
++    /// https://www.usb.org/defined-class-codes
++    #[packed_field(bytes = "5")]
++    pub b_device_sub_class: u8,
++    /// Protocol code (assigned by the USB-IF).
++    /// https://www.usb.org/defined-class-codes
++    #[packed_field(bytes = "6")]
++    pub b_device_protocol: u8,
++    /// Maximum packet size for Endpoint zero (only 8, 16, 32, or 64 are valid).
++    #[packed_field(bytes = "7")]
++    pub b_max_packet_size_0: u8,
++    /// Vendor ID (assigned by the USB-IF).
++    #[packed_field(bytes = "8..=9", endian = "lsb")]
++    pub id_vendor: Integer<u16, packed_bits::Bits<16>>,
++    /// Product ID (assigned by the manufacturer).
++    #[packed_field(bytes = "10..=11", endian = "lsb")]
++    pub id_product: Integer<u16, packed_bits::Bits<16>>,
++    /// Device release number in binary-coded decimal.
++    #[packed_field(bytes = "12..=13", endian = "lsb")]
++    pub bcd_device: Integer<u16, packed_bits::Bits<16>>,
++    /// Index of string descriptor describing manufacturer. Set to '0' if no
++    /// string descriptors are provided.
++    #[packed_field(bytes = "14")]
++    pub i_manufacturer: u8,
++    /// Index of string descriptor describing product. Set to '0' if no string
++    /// descriptors are provided.
++    #[packed_field(bytes = "15")]
++    pub i_product: u8,
++    /// Index of string descriptor describing the device's serial number. Set
++    /// to '0' if no string descriptors are provided.
++    #[packed_field(bytes = "16")]
++    pub i_serial_number: u8,
++    /// Number of possible configurations.
++    #[packed_field(bytes = "17")]
++    pub b_num_configurations: u8,
++}
++
++impl DeviceDescriptor {
++    pub fn new(vendor_id: u16, product_id: u16) -> Self {
++        Self {
++            b_length: 18,
++            b_descriptor_type: DescriptorType::Device as u8,
++            bcd_usb: Integer::from_primitive(0x0200),
++            b_device_class: 0x00,
++            b_device_sub_class: 0x00,
++            b_device_protocol: 0x00,
++            b_max_packet_size_0: 0x10,
++            id_vendor: Integer::from_primitive(vendor_id),
++            id_product: Integer::from_primitive(product_id),
++            bcd_device: Integer::from_primitive(0x0300),
++            i_manufacturer: 0x01, // String 1
++            i_product: 0x02,      // String 2
++            i_serial_number: 0x00,
++            b_num_configurations: 0x01,
++        }
++    }
++}
++
++impl Default for DeviceDescriptor {
++    fn default() -> Self {
++        Self::new(0x1234, 0x5678)
++    }
++}
++
++/// A high-speed capable device that has different device information for
++/// full-speed and high-speed must have a Device Qualifier Descriptor. For
++/// example, if the device is currently operating at full-speed, the Device
++/// Qualifier returns information about how it would operate at high-speed and
++/// vice-versa.
++///
++/// The fields for the vendor, product, device, manufacturer, and serial number
++/// are not included. This information is constant for a device regardless of
++/// the supported speeds.
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "10")]
++pub struct DeviceQualifierDescriptor {
++    /// Size of this descriptor in bytes.
++    #[packed_field(bytes = "0")]
++    pub b_length: u8,
++    /// Device Qualifier Descriptor Type = 6.
++    #[packed_field(bytes = "1")]
++    pub b_type: u8,
++    /// USB Specification Release Number in Binary-Coded Decimal (i.e., 2.10 is
++    /// 210h). This field identifies the release of the USB Specification with
++    /// which the device and its descriptors are compliant. At least V2.00 is
++    /// required to use this descriptor.
++    #[packed_field(bytes = "2..=3", endian = "lsb")]
++    pub bcd_usb: Integer<u16, packed_bits::Bits<16>>,
++    /// Class code (assigned by the USB-IF).
++    /// https://www.usb.org/defined-class-codes
++    #[packed_field(bytes = "4")]
++    pub b_device_class: u8,
++    /// Subclass code (assigned by the USB-IF).
++    /// https://www.usb.org/defined-class-codes
++    #[packed_field(bytes = "5")]
++    pub b_device_sub_class: u8,
++    /// Protocol code (assigned by the USB-IF).
++    /// https://www.usb.org/defined-class-codes
++    #[packed_field(bytes = "6")]
++    pub b_device_protocol: u8,
++    /// Maximum packet size for other speed.
++    #[packed_field(bytes = "7")]
++    pub b_max_packet_size_0: u8,
++    /// Number of other-speed configurations.
++    #[packed_field(bytes = "8")]
++    pub b_num_configurations: u8,
++    /// Reserved for future use, must be zero.
++    #[packed_field(bytes = "9")]
++    pub b_reserved: u8,
++}
++
++impl DeviceQualifierDescriptor {
++    pub fn new() -> Self {
++        Self {
++            b_length: 10,
++            b_type: DescriptorType::DeviceQualifier as u8,
++            bcd_usb: Integer::from_primitive(0x0200),
++            b_device_class: 0x03,
++            b_device_sub_class: 0x00,
++            b_device_protocol: 0x00,
++            b_max_packet_size_0: 0x10,
++            b_num_configurations: 0x01,
++            b_reserved: 0x00,
++        }
++    }
++}
++
++impl Default for DeviceQualifierDescriptor {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// Configuration is a higher-level structure for building a USB payload from
++/// [ConfigurationDescriptor] and one or more [InterfaceDescriptor].
++#[derive(Debug, Clone)]
++pub struct Configuration {
++    pub conf_desc: ConfigurationDescriptor,
++    pub interfaces: Vec<Interface>,
++}
++
++impl Configuration {
++    pub fn new(conf_desc: ConfigurationDescriptor, interfaces: Vec<Interface>) -> Self {
++        Self {
++            conf_desc,
++            interfaces,
++        }
++    }
++
++    /// Pack the configuration into a byte array
++    pub fn pack_to_vec(&self) -> Result<Vec<u8>, PackingError> {
++        // Get the size of the total configuration to allocate the
++        // byte array to the correct size.
++        let size = self.get_size();
++        let mut result: Vec<u8> = Vec::with_capacity(size);
++
++        // Update the config total size and num interfaces
++        let mut config = self.conf_desc;
++        config.b_num_interfaces = self.interfaces.len() as u8;
++        config.w_total_length = Integer::from_primitive(size as u16);
++
++        // Pack the config descriptor
++        let mut bytes = config.pack_to_vec()?;
++        result.append(&mut bytes);
++
++        // Pack and append each interface descriptor
++        for iface in self.interfaces.iter() {
++            result.append(&mut iface.pack_to_vec()?);
++        }
++
++        Ok(result)
++    }
++
++    /// Returns the byte serialized size of the configuration
++    pub fn get_size(&self) -> usize {
++        let mut size = 9;
++        for iface in self.interfaces.iter() {
++            size += iface.get_size();
++        }
++        size
++    }
++}
++
++impl Display for Configuration {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "{}", self.conf_desc)
++    }
++}
++
++/// [Configuration] builder for generating a new USB configuration
++pub struct ConfigurationBuilder {
++    config: Configuration,
++}
++
++impl ConfigurationBuilder {
++    /// Create a new configuration builder for building a USB config
++    pub fn new() -> Self {
++        Self {
++            config: Configuration {
++                conf_desc: ConfigurationDescriptor::new(),
++                interfaces: vec![],
++            },
++        }
++    }
++
++    /// Construct the new USB configuration
++    pub fn build(&self) -> Configuration {
++        self.config.clone()
++    }
++
++    /// Set the maximum power for this device.
++    /// Maximum power consumption of the USB device from the bus in this specific
++    /// configuration when the device is fully operational. Expressed in 2mA
++    /// units (i.e., 50 = 100mA).
++    #[allow(non_snake_case)]
++    pub fn max_power(&mut self, max_power_mA: u16) -> &mut Self {
++        self.config.conf_desc.b_max_power = (max_power_mA / 2) as u8;
++        self
++    }
++
++    /// Set the interface for this configuration
++    pub fn interface(&mut self, mut interface: Interface) -> &mut Self {
++        // Set the interface number
++        interface.set_interface_number(self.config.interfaces.len() as u8);
++
++        // Add the interface to the config and update the number of interfaces
++        self.config.interfaces.push(interface);
++        self.config.conf_desc.b_num_interfaces = self.config.interfaces.len() as u8;
++
++        // Update the total size
++        let mut size = 9; // Start with the size of the config desc header
++        for iface in self.config.interfaces.iter() {
++            size += iface.get_size();
++        }
++        self.config.conf_desc.w_total_length = Integer::from_primitive(size as u16);
++
++        self
++    }
++}
++
++impl Default for ConfigurationBuilder {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// The Configuration Descriptor contains information about the device power
++/// requirements and the number of interfaces it can support. A device can have
++/// multiple configurations. The host can select the configuration that best
++/// matches the requirements of the application software.
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "9")]
++pub struct ConfigurationDescriptor {
++    /// Size of this descriptor in bytes.
++    #[packed_field(bytes = "0")]
++    pub b_length: u8,
++    /// Configuration Descriptor Type = 2.
++    #[packed_field(bytes = "1")]
++    pub b_descriptor_type: u8,
++    /// Total length of data returned for this configuration. Includes the
++    /// combined length of all descriptors (configuration, interface, endpoint,
++    /// and class or vendor specific) returned for this configuration.
++    #[packed_field(bytes = "2..=3", endian = "lsb")]
++    pub w_total_length: Integer<u16, packed_bits::Bits<16>>,
++    /// Number of interfaces supported by this configuration.
++    #[packed_field(bytes = "4")]
++    pub b_num_interfaces: u8,
++    /// Value to select this configuration with SetConfiguration().
++    #[packed_field(bytes = "5")]
++    pub b_configuration_value: u8,
++    /// Index of string descriptor describing this configuration.
++    #[packed_field(bytes = "6")]
++    pub i_configuration: u8,
++    /// A device configuration that uses power from the bus and a local source
++    /// reports a non-zero value in bMaxPower to indicate the amount of bus
++    /// power required and sets D6. The actual power source at runtime can be
++    /// determined using the GetStatus(DEVICE) request. If a device configuration
++    /// supports remote wakeup, D5 is set to 1.
++    #[packed_field(bytes = "7")]
++    pub bm_attributes: u8,
++    /// Maximum power consumption of the USB device from the bus in this specific
++    /// configuration when the device is fully operational. Expressed in 2mA
++    /// units (i.e., 50 = 100mA).
++    #[packed_field(bytes = "8")]
++    pub b_max_power: u8,
++}
++
++impl ConfigurationDescriptor {
++    pub fn new() -> Self {
++        Self {
++            b_length: 9,
++            b_descriptor_type: DescriptorType::Configuration as u8,
++            w_total_length: Integer::from_primitive(0),
++            b_num_interfaces: 0,
++            b_configuration_value: 1,
++            i_configuration: 0,
++            bm_attributes: 0x80,
++            b_max_power: 0,
++        }
++    }
++}
++
++impl Default for ConfigurationDescriptor {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++#[derive(Debug, Clone)]
++pub enum Interface {
++    Hid(HidInterface),
++}
++
++impl Interface {
++    /// Set the interface number
++    pub fn set_interface_number(&mut self, num: u8) {
++        match self {
++            Interface::Hid(iface) => iface.set_interface_number(num),
++        }
++    }
++
++    /// Serialize the interface into bytes
++    pub fn pack_to_vec(&self) -> Result<Vec<u8>, PackingError> {
++        match self {
++            Interface::Hid(iface) => iface.pack_to_vec(),
++        }
++    }
++
++    /// Get the total serialized size of the interface
++    pub fn get_size(&self) -> usize {
++        match self {
++            Interface::Hid(iface) => iface.get_size(),
++        }
++    }
++
++    /// Returns the interface class
++    pub fn get_class(&self) -> InterfaceClass {
++        match self {
++            Interface::Hid(iface) => iface.get_class(),
++        }
++    }
++}
++
++/// USB defines class code information that is used to identify a device’s
++/// functionality and to nominally load a device driver based on that
++/// functionality.
++/// Source: https://www.usb.org/defined-class-codes
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum InterfaceClass {
++    Audio = 0x01,
++    Cdc = 0x02,
++    Hid = 0x03,
++    Physical = 0x05,
++    Image = 0x06,
++    Printer = 0x07,
++    MassStorage = 0x08,
++    CdcData = 0x0a,
++    SmartCard = 0x0b,
++    ContentSecurity = 0x0d,
++    Video = 0x0e,
++    PersonalHealthcare = 0x0f,
++    AudioVideo = 0x10,
++    UsbTypeCBridge = 0x12,
++    UsbBulkDisplayProtocol = 0x13,
++    MctpOverUsbProtocol = 0x14,
++    I3C = 0x3c,
++    Diagnostic = 0xdc,
++    WirelessController = 0xe0,
++    Miscellaneous = 0xef,
++    ApplicationSpecific = 0xfe,
++    VendorSpecific = 0xff,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "9")]
++pub struct InterfaceDescriptor {
++    /// Size of this descriptor in bytes.
++    #[packed_field(bytes = "0")]
++    pub b_length: u8,
++    /// Interface Descriptor Type = 4.
++    #[packed_field(bytes = "1")]
++    pub b_descriptor_type: u8,
++    /// The number of this interface.
++    #[packed_field(bytes = "2")]
++    pub b_interface_number: u8,
++    /// Value used to select an alternate setting for the interface identified
++    /// in the prior field. Allows an interface to change the settings on the fly.
++    #[packed_field(bytes = "3")]
++    pub b_alternate_setting: u8,
++    /// Number of endpoints used by this interface (excluding endpoint zero).
++    #[packed_field(bytes = "4")]
++    pub b_num_endpoints: u8,
++    /// Class code (assigned by the USB-IF).
++    #[packed_field(bytes = "5", ty = "enum")]
++    pub b_interface_class: InterfaceClass,
++    /// Subclass code (assigned by the USB-IF).
++    #[packed_field(bytes = "6")]
++    pub b_interface_subclass: u8,
++    /// Protocol code (assigned by the USB).
++    #[packed_field(bytes = "7")]
++    pub b_interface_protocol: u8,
++    /// Index of string descriptor describing this interface.
++    #[packed_field(bytes = "8")]
++    pub i_interface: u8,
++}
++
++impl InterfaceDescriptor {
++    pub fn new() -> Self {
++        Self {
++            b_length: 9,
++            b_descriptor_type: DescriptorType::Interface as u8,
++            b_interface_number: 0,
++            b_alternate_setting: 0,
++            b_num_endpoints: 1,
++            b_interface_class: InterfaceClass::Hid,
++            b_interface_subclass: 0,
++            b_interface_protocol: 0,
++            i_interface: 0,
++        }
++    }
++}
++
++impl Default for InterfaceDescriptor {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// [EndpointDescriptor] builder for constructing an endpoint descriptor
++pub struct EndpointBuilder {
++    descriptor: EndpointDescriptor,
++}
++
++impl EndpointBuilder {
++    pub fn new() -> Self {
++        Self {
++            descriptor: EndpointDescriptor::new(),
++        }
++    }
++
++    /// Construct the new Endpoint configuration.
++    pub fn build(&self) -> EndpointDescriptor {
++        self.descriptor
++    }
++
++    /// Set the endpoint address number. Should be greater than 0.
++    pub fn address_num(&mut self, num: u8) -> &mut Self {
++        self.descriptor.b_endpoint_address_num = Integer::from_primitive(num);
++        self
++    }
++
++    /// Set the endpoint direction
++    pub fn direction(&mut self, direction: Direction) -> &mut Self {
++        self.descriptor.b_endpoint_address_direction = direction;
++        self
++    }
++
++    /// Set the endpoint transfer type
++    pub fn transfer_type(&mut self, xfer_type: TransferType) -> &mut Self {
++        self.descriptor.bm_attributes_xfer_type = xfer_type;
++        self
++    }
++
++    /// Set the endpoint synchronization type
++    pub fn sync_type(&mut self, sync_type: SynchronizationType) -> &mut Self {
++        self.descriptor.bm_attributes_sync_type = sync_type;
++        self
++    }
++
++    /// Set the endpoint usage type
++    pub fn usage_type(&mut self, usage_type: UsageType) -> &mut Self {
++        self.descriptor.bm_attributes_usage_type = usage_type;
++        self
++    }
++
++    /// Set the endpoint max packet size
++    pub fn max_packet_size(&mut self, size: u16) -> &mut Self {
++        self.descriptor.w_max_packet_size = Integer::from_primitive(size);
++        self
++    }
++
++    /// Interval for polling endpoint for data transfers. Expressed in frames
++    /// or micro-frames depending on the operating speed (1ms, or 125μs units).
++    pub fn interval(&mut self, interval: u8) -> &mut Self {
++        self.descriptor.b_interval = interval;
++        self
++    }
++}
++
++impl Default for EndpointBuilder {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// Transfer type
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum TransferType {
++    Control = 0,
++    Isochronous = 1,
++    Bulk = 2,
++    Interrupt = 3,
++}
++
++/// Synchronization type
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum SynchronizationType {
++    NoSynchronization = 0,
++    Asynchronous = 1,
++    Adaptive = 2,
++    Synchronous = 3,
++}
++
++/// Usage type
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum UsageType {
++    Data = 0,
++    Feedback = 1,
++    ImplicitFeedback = 2,
++    Reserved = 3,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "7")]
++pub struct EndpointDescriptor {
++    /// Size of this descriptor in bytes.
++    #[packed_field(bytes = "0")]
++    pub b_length: u8,
++    /// Endpoint Descriptor Type = 5.
++    #[packed_field(bytes = "1", ty = "enum")]
++    pub b_descriptor_type: DescriptorType,
++    /// Byte 2
++    /// The address of the endpoint on the USB device described by this
++    /// descriptor. The address is encoded as follows:
++    ///
++    /// * Bit 3...0: The endpoint number
++    /// * Bit 6...4: Reserved, reset to zero
++    /// * Bit 7: Direction, ignored for control endpoints.
++    ///   * 0 = OUT endpoint
++    ///   * 1 = IN endpoint
++    #[packed_field(bits = "16", ty = "enum")]
++    pub b_endpoint_address_direction: Direction,
++    #[packed_field(bits = "17..=19", endian = "lsb")]
++    pub b_endpoint_address_reserved: Integer<u8, packed_bits::Bits<3>>,
++    #[packed_field(bits = "20..=23", endian = "lsb")]
++    pub b_endpoint_address_num: Integer<u8, packed_bits::Bits<4>>,
++    /// Byte 3
++    /// The endpoint attribute when configured through bConfigurationValue.
++    ///
++    /// * Bits 1..0: Transfer Type
++    ///   * 00 = Control
++    ///   * 01 = Isochronous
++    ///   * 10 = Bulk
++    ///   * 11 = Interrupt
++    ///
++    /// For non-isochronous endpoints, bits 5..2 must be set to zero. For
++    /// isochronous endpoints, they are defined as:
++    ///
++    /// * Bits 3..2: Synchronization Type
++    ///   * 00 = No Synchronization
++    ///   * 01 = Asynchronous
++    ///   * 10 = Adaptive
++    ///   * 11 = Synchronous
++    /// * Bits 5..4: Usage Type
++    ///   * 00 = Data
++    ///   * 01 = Feedback
++    ///   * 10 = Implicit feedback
++    ///   * 11 = Reserved
++    ///
++    /// All other bits are reserved and must be reset to zero.
++    #[packed_field(bits = "24..=25")]
++    pub bm_attributes_reserved: Integer<u8, packed_bits::Bits<2>>,
++    #[packed_field(bits = "26..=27", ty = "enum")]
++    pub bm_attributes_usage_type: UsageType,
++    #[packed_field(bits = "28..=29", ty = "enum")]
++    pub bm_attributes_sync_type: SynchronizationType,
++    #[packed_field(bits = "30..=31", ty = "enum")]
++    pub bm_attributes_xfer_type: TransferType,
++    /// Is the maximum packet size of this endpoint. For isochronous endpoints,
++    /// this value is used to reserve the time on the bus, required for the
++    /// per-(micro)frame data payloads.
++    ///
++    /// * Bits 10..0 = max. packet size (in bytes).
++    ///
++    /// For high-speed isochronous and interrupt endpoints:
++    ///
++    /// * Bits 12..11 = number of additional transaction opportunities per micro-frame:
++    ///   * 00 = None (1 transaction per micro-frame)
++    ///   * 01 = 1 additional (2 per micro-frame)
++    ///   * 10 = 2 additional (3 per micro-frame)
++    ///   * 11 = Reserved
++    /// * Bits 15..13 are reserved and must be set to zero.
++    #[packed_field(bytes = "4..=5", endian = "lsb")]
++    pub w_max_packet_size: Integer<u16, packed_bits::Bits<16>>,
++    /// Interval for polling endpoint for data transfers. Expressed in frames
++    /// or micro-frames depending on the operating speed (1ms, or 125μs units).
++    #[packed_field(bytes = "6")]
++    pub b_interval: u8,
++}
++
++impl EndpointDescriptor {
++    pub fn new() -> Self {
++        Self {
++            b_length: 7,
++            b_descriptor_type: DescriptorType::Endpoint,
++            b_endpoint_address_num: Integer::from_primitive(1),
++            b_endpoint_address_reserved: Integer::from_primitive(0),
++            b_endpoint_address_direction: Direction::Out,
++            bm_attributes_xfer_type: TransferType::Control,
++            bm_attributes_sync_type: SynchronizationType::NoSynchronization,
++            bm_attributes_usage_type: UsageType::Data,
++            bm_attributes_reserved: Integer::from_primitive(0),
++            w_max_packet_size: Integer::from_primitive(0),
++            b_interval: 1,
++        }
++    }
++}
++
++impl Default for EndpointDescriptor {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// String descriptors are optional and add human readable information to the
++/// other descriptors. If a device does not support string descriptors, all
++/// references to string descriptors within device, configuration, and interface
++/// descriptors must be set to zero.
++///
++/// Max character count is 126 (2 string descriptor header bytes + 126 UTF-16
++/// characters).
++#[derive(Debug, Clone)]
++pub struct StringDescriptor {
++    data: Vec<u8>,
++    str: Option<String>,
++}
++
++impl StringDescriptor {
++    pub fn pack_to_vec(&self) -> Result<Vec<u8>, PackingError> {
++        let b_length = self.data.len() as u8 + 2;
++        let b_descriptor_type = DescriptorType::String.to_primitive();
++        let mut str_bytes = self.data.clone();
++        if self.data.len() > 126 {
++            return Err(PackingError::InvalidValue);
++        }
++
++        let mut desc = Vec::with_capacity(b_length as usize);
++        desc.push(b_length);
++        desc.push(b_descriptor_type);
++        desc.append(&mut str_bytes);
++
++        Ok(desc)
++    }
++}
++
++impl Display for StringDescriptor {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "{}", self.str.clone().unwrap_or_default())
++    }
++}
++
++impl From<String> for StringDescriptor {
++    fn from(value: String) -> Self {
++        let mut bytes = Vec::with_capacity(value.len() * 2);
++        let utf16_enc: Vec<u16> = value.encode_utf16().collect();
++        for wbyte in utf16_enc.iter() {
++            let mut byte_pair = wbyte.to_le_bytes().to_vec();
++            bytes.append(&mut byte_pair);
++        }
++
++        Self {
++            data: bytes,
++            str: Some(value),
++        }
++    }
++}
++
++impl From<&str> for StringDescriptor {
++    fn from(value: &str) -> Self {
++        let mut bytes = Vec::with_capacity(value.len() * 2);
++        let utf16_enc: Vec<u16> = value.encode_utf16().collect();
++        for wbyte in utf16_enc.iter() {
++            let mut byte_pair = wbyte.to_le_bytes().to_vec();
++            bytes.append(&mut byte_pair);
++        }
++
++        Self {
++            data: bytes,
++            str: Some(value.to_string()),
++        }
++    }
++}
++
++impl From<Vec<LangId>> for StringDescriptor {
++    fn from(value: Vec<LangId>) -> Self {
++        let mut bytes: Vec<u8> = Vec::with_capacity(value.len() * 2);
++        for lang in value {
++            let lang_id = lang as u16;
++            let mut lang_bytes = lang_id.to_lsb_bytes().to_vec();
++            bytes.append(&mut lang_bytes);
++        }
++        Self {
++            data: bytes,
++            str: None,
++        }
++    }
++}
++
++/// 16-bit language ID (LANGID) defined by the USB-IF
++pub enum LangId {
++    Afrikaans = 0x0436,
++    Albanian = 0x041c,
++    ArabicSaudiArabia = 0x0401,
++    ArabicIraq = 0x0801,
++    ArabicEgypt = 0x0c01,
++    ArabicLibya = 0x1001,
++    ArabicAlgeria = 0x1401,
++    ArabicMorocco = 0x1801,
++    ArabicTunisia = 0x1c01,
++    ArabicOman = 0x2001,
++    ArabicYemen = 0x2401,
++    ArabicSyria = 0x2801,
++    ArabicJordan = 0x2c01,
++    ArabicLebanon = 0x3001,
++    ArabicKuwait = 0x3401,
++    ArabicUAE = 0x3801,
++    ArabicBahrain = 0x3c01,
++    ArabicQatar = 0x4001,
++    Armenian = 0x042b,
++    Assamese = 0x044d,
++    AzeriLatin = 0x042c,
++    AzeriCyrillic = 0x082c,
++    Basque = 0x042d,
++    Belarussian = 0x0423,
++    Bengali = 0x0445,
++    Bulgarian = 0x0402,
++    Burmese = 0x0455,
++    Catalan = 0x0403,
++    ChineseTaiwan = 0x0404,
++    ChinesePRC = 0x0804,
++    ChineseHongKongSARPRC = 0x0c04,
++    ChineseSingapore = 0x1004,
++    ChineseMacauSAR = 0x1404,
++    Croatian = 0x041a,
++    Czech = 0x0405,
++    Danish = 0x0406,
++    DutchNetherlands = 0x0413,
++    DutchBelgium = 0x0813,
++    EnglishUnitedStates = 0x0409,
++    EnglishUnitedKingdom = 0x0809,
++    EnglishAustralian = 0x0c09,
++    EnglishCanadian = 0x1009,
++    EnglishNewZealand = 0x1409,
++    EnglishIreland = 0x1809,
++    EnglishSouthAfrica = 0x1c09,
++    EnglishJamaica = 0x2009,
++    EnglishCaribbean = 0x2409,
++    EnglishBelize = 0x2809,
++    EnglishTrinidad = 0x2c09,
++    EnglishZimbabwe = 0x3009,
++    EnglishPhilippines = 0x3409,
++    Estonian = 0x0425,
++    Faeroese = 0x0438,
++    Farsi = 0x0429,
++    Finnish = 0x040b,
++    FrenchStandard = 0x040c,
++    FrenchBelgian = 0x080c,
++    FrenchCanadian = 0x0c0c,
++    FrenchSwitzerland = 0x100c,
++    FrenchLuxembourg = 0x140c,
++    FrenchMonaco = 0x180c,
++    Georgian = 0x0437,
++    GermanStandard = 0x0407,
++    GermanSwitzerland = 0x0807,
++    GermanAustria = 0x0c07,
++    GermanLuxembourg = 0x1007,
++    GermanLiechtenstein = 0x1407,
++    Greek = 0x0408,
++    Gujarati = 0x0447,
++    Hebrew = 0x040d,
++    Hindi = 0x0439,
++    Hungarian = 0x040e,
++    Icelandic = 0x040f,
++    Indonesian = 0x0421,
++    ItalianStandard = 0x0410,
++    ItalianSwitzerland = 0x0810,
++    Japanese = 0x0411,
++    Kannada = 0x044b,
++    KashmiriIndia = 0x0860,
++    Kazakh = 0x043f,
++    Konkani = 0x0457,
++    Korean = 0x0412,
++    KoreanJohab = 0x0812,
++    Latvian = 0x0426,
++    Lithuanian = 0x0427,
++    LithuanianClassic = 0x0827,
++    Macedonian = 0x042f,
++    MalayMalaysian = 0x043e,
++    MalayBruneiDarussalam = 0x083e,
++    Malayalam = 0x044c,
++    Manipuri = 0x0458,
++    Marathi = 0x044e,
++    NepaliIndia = 0x0861,
++    NorwegianBokmal = 0x0414,
++    NorwegianNynorsk = 0x0814,
++    Oriya = 0x0448,
++    Polish = 0x0415,
++    PortugueseBrazil = 0x0416,
++    PortugueseStandard = 0x0816,
++    Punjabi = 0x0446,
++    Romanian = 0x0418,
++    Russian = 0x0419,
++    Sanskrit = 0x044f,
++    SerbianCyrillic = 0x0c1a,
++    SerbianLatin = 0x081a,
++    Sindhi = 0x0459,
++    Slovak = 0x041b,
++    Slovenian = 0x0424,
++    SpanishTraditionalSort = 0x040a,
++    SpanishMexican = 0x080a,
++    SpanishModernSort = 0x0c0a,
++    SpanishGuatemala = 0x100a,
++    SpanishCostaRica = 0x140a,
++    SpanishPanama = 0x180a,
++    SpanishDominicanRepublic = 0x1c0a,
++    SpanishVenezuela = 0x200a,
++    SpanishColombia = 0x240a,
++    SpanishPeru = 0x280a,
++    SpanishArgentina = 0x2c0a,
++    SpanishEcuador = 0x300a,
++    SpanishChile = 0x340a,
++    SpanishUruguay = 0x380a,
++    SpanishParaguay = 0x3c0a,
++    SpanishBolivia = 0x400a,
++    SpanishElSalvador = 0x440a,
++    SpanishHonduras = 0x480a,
++    SpanishNicaragua = 0x4c0a,
++    SpanishPuertoRico = 0x500a,
++    Sutu = 0x0430,
++    SwahiliKenya = 0x0441,
++    Swedish = 0x041d,
++    SwedishFinland = 0x081d,
++    Tamil = 0x0449,
++    TatarTatarstan = 0x0444,
++    Telugu = 0x044a,
++    Thai = 0x041e,
++    Turkish = 0x041f,
++    Ukrainian = 0x0422,
++    UrduPakistan = 0x0420,
++    UrduIndia = 0x0820,
++    UzbekLatin = 0x0443,
++    UzbekCyrillic = 0x0843,
++    Vietnamese = 0x042a,
++    HIDUsageDataDescriptor = 0x04ff,
++    HIDVendorDefined1 = 0xf0ff,
++    HIDVendorDefined2 = 0xf4ff,
++    HIDVendorDefined3 = 0xf8ff,
++    HIDVendorDefined4 = 0xfcff,
++}
+diff --git a/deps/virtual-usb-rs/src/usb/cdc.rs b/deps/virtual-usb-rs/src/usb/cdc.rs
+new file mode 100644
+index 0000000..c730e89
+--- /dev/null
++++ b/deps/virtual-usb-rs/src/usb/cdc.rs
+@@ -0,0 +1,109 @@
++use packed_struct::prelude::*;
++
++pub enum CdcSubclass {
++    None = 0x00,
++    DirectLineControlModel = 0x01,
++}
++
++///// [Interface] builder for constructing an CDC (Communication Device Class)
++///// interface descriptor.
++//pub struct CdcInterfaceBuilder {
++//    iface: Interface,
++//}
++//
++//impl CdcInterfaceBuilder {
++//    pub fn new() -> Self {
++//        let mut iface = Interface::new();
++//        iface.iface_desc.b_interface_class = InterfaceClass::Cdc;
++//
++//        Self { iface }
++//    }
++//
++//    /// Construct the new Interface configuration
++//    pub fn build(&self) -> Interface {
++//        self.iface.clone()
++//    }
++//
++//    /// Set the interface subclass
++//    pub fn subclass(&mut self, subclass: u8) -> &mut Self {
++//        self.iface.iface_desc.b_interface_subclass = subclass;
++//        self
++//    }
++//}
++
++//pub struct CDC {
++//    header_func_descs: Vec<HeaderFunctionalDescriptor>,
++//    call_management_func_descs: Vec<CallManagementFunctionalDescriptor>,
++//    acm_func_descs: Vec<AbstractControlManagementFunctionalDescriptor>,
++//    union_func_descs: Vec<UnionFunctionalDescriptor>,
++//    endpoint_descs: Vec<EndpointDescriptor>,
++//}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "5")]
++pub struct HeaderFunctionalDescriptor {
++    #[packed_field(bytes = "0")]
++    pub b_function_length: u8,
++    #[packed_field(bytes = "1")]
++    pub b_descriptor_type: u8,
++    #[packed_field(bytes = "2")]
++    pub b_descriptor_subtype: u8,
++    #[packed_field(bytes = "3..=4", endian = "lsb")]
++    pub bcd_cdc: Integer<u16, packed_bits::Bits<16>>,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "4")]
++pub struct AbstractControlManagementFunctionalDescriptor {
++    #[packed_field(bytes = "0")]
++    pub b_function_length: u8,
++    #[packed_field(bytes = "1")]
++    pub b_descriptor_type: u8,
++    #[packed_field(bytes = "2")]
++    pub b_descriptor_subtype: u8,
++    #[packed_field(bytes = "3")]
++    pub bm_capabilities: u8,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "5")]
++pub struct UnionFunctionalDescriptor {
++    #[packed_field(bytes = "0")]
++    pub b_function_length: u8,
++    #[packed_field(bytes = "1")]
++    pub b_descriptor_type: u8,
++    #[packed_field(bytes = "2")]
++    pub b_descriptor_subtype: u8,
++    #[packed_field(bytes = "3")]
++    pub b_master_interface: u8,
++    #[packed_field(bytes = "4")]
++    pub b_slave_interface0: u8,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "5")]
++pub struct CallManagementFunctionalDescriptor {
++    #[packed_field(bytes = "0")]
++    pub b_function_length: u8,
++    #[packed_field(bytes = "1")]
++    pub b_descriptor_type: u8,
++    #[packed_field(bytes = "2")]
++    pub b_descriptor_subtype: u8,
++    #[packed_field(bytes = "3")]
++    pub bm_capabilities: u8,
++    #[packed_field(bytes = "4")]
++    pub b_data_interface: u8,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "7")]
++pub struct LineCoding {
++    #[packed_field(bytes = "0..=3", endian = "lsb")]
++    pub dw_dte_rate: Integer<u32, packed_bits::Bits<32>>,
++    #[packed_field(bytes = "4")]
++    pub b_char_format: u8,
++    #[packed_field(bytes = "5")]
++    pub b_parity_type: u8,
++    #[packed_field(bytes = "6")]
++    pub b_data_bits: u8,
++}
+diff --git a/deps/virtual-usb-rs/src/usb/hid.rs b/deps/virtual-usb-rs/src/usb/hid.rs
+new file mode 100644
+index 0000000..a3ae832
+--- /dev/null
++++ b/deps/virtual-usb-rs/src/usb/hid.rs
+@@ -0,0 +1,468 @@
++//! HID (Human Interface Device)
++//! https://www.usb.org/sites/default/files/hid1_11.pdf
++
++use std::fmt::Display;
++
++use packed_struct::prelude::*;
++
++use super::{
++    Direction, EndpointDescriptor, Interface, InterfaceClass, InterfaceDescriptor, Recipient,
++    SetupRequest, StandardRequest, Type,
++};
++
++/// HID class-specific descriptor request type (wValue)
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum HidDescriptorType {
++    Hid = 0x21,
++    Report = 0x22,
++    Physical = 0x23,
++}
++
++/// GetDescriptor representation of a SetupRequest for Human Interface Devices
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "8")]
++pub struct HidGetDescriptorRequest {
++    /// byte 0
++    #[packed_field(bits = "0", ty = "enum")]
++    pub bm_request_type_direction: Direction,
++    #[packed_field(bits = "1..=2", ty = "enum")]
++    pub bm_request_type_kind: Type,
++    #[packed_field(bits = "3..=7", ty = "enum")]
++    pub bm_request_type_recipient: Recipient,
++    // byte 1
++    #[packed_field(bytes = "1", ty = "enum")]
++    pub b_request: StandardRequest,
++    // byte 2-3 (wValue)
++    #[packed_field(bytes = "2")]
++    pub b_descriptor_index: u8,
++    #[packed_field(bytes = "3", ty = "enum")]
++    pub b_descriptor_type: HidDescriptorType,
++    // byte 4-5 (wIndex)
++    #[packed_field(bytes = "4..=5", endian = "lsb")]
++    pub w_interface_number: Integer<u16, packed_bits::Bits<16>>,
++    // byte 6-7 (wLength)
++    #[packed_field(bytes = "6..=7", endian = "lsb")]
++    pub w_descriptor_length: Integer<u16, packed_bits::Bits<16>>,
++}
++
++impl From<SetupRequest> for HidGetDescriptorRequest {
++    fn from(value: SetupRequest) -> Self {
++        let data = value.pack().unwrap();
++        HidGetDescriptorRequest::unpack(&data).unwrap()
++    }
++}
++
++/// HID class-specific request type (bRequest)
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum HidRequestType {
++    Unknown = 0x00,
++    /// The Get_Report request allows the host to receive a report via the Control pipe.
++    GetReport = 0x01,
++    /// The Get_Idle request reads the current idle rate for a particular Input report (see:
++    /// Set_Idle request).
++    GetIdle = 0x02,
++    /// The Get_Protocol request reads which protocol is currently active (either the boot
++    /// protocol or the report protocol.)
++    GetProtocol = 0x03,
++    _Reverved0 = 0x04,
++    _Reverved1 = 0x05,
++    _Reverved2 = 0x06,
++    _Reverved3 = 0x07,
++    _Reverved4 = 0x08,
++    /// The Set_Report request allows the host to send a report to the device, possibly
++    /// setting the state of input, output, or feature controls.
++    SetReport = 0x09,
++    /// The Set_Idle request silences a particular report on the Interrupt In pipe until a
++    /// new event occurs or the specified amount of time passes
++    SetIdle = 0x0a,
++    /// The Set_Protocol switches between the boot protocol and the report protocol (or
++    /// vice versa).
++    SetProtocol = 0x0b,
++}
++
++impl From<StandardRequest> for HidRequestType {
++    fn from(value: StandardRequest) -> Self {
++        match value.to_primitive() {
++            0x01 => Self::GetReport,
++            0x02 => Self::GetIdle,
++            0x03 => Self::GetProtocol,
++            0x04 => Self::_Reverved0,
++            0x05 => Self::_Reverved1,
++            0x06 => Self::_Reverved2,
++            0x07 => Self::_Reverved3,
++            0x08 => Self::_Reverved4,
++            0x09 => Self::SetReport,
++            0x0a => Self::SetIdle,
++            0x0b => Self::SetProtocol,
++            _ => Self::Unknown,
++        }
++    }
++}
++
++/// A Human Interface Device (HID) USB request
++pub enum HidRequest {
++    Unknown,
++    GetReport(HidReportRequest),
++    SetReport(HidReportRequest),
++    SetIdle(HidSetIdleRequest),
++}
++
++// TODO: implement TryFrom instead
++impl From<SetupRequest> for HidRequest {
++    fn from(setup: SetupRequest) -> Self {
++        let request_type = HidRequestType::from(setup.b_request);
++        match request_type {
++            HidRequestType::GetReport => Self::GetReport(setup.into()),
++            HidRequestType::GetIdle => todo!(),
++            HidRequestType::GetProtocol => todo!(),
++            HidRequestType::SetReport => Self::SetReport(setup.into()),
++            HidRequestType::SetIdle => Self::SetIdle(setup.into()),
++            HidRequestType::SetProtocol => todo!(),
++            _ => Self::Unknown,
++        }
++    }
++}
++
++/// SetIdle request
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "8")]
++pub struct HidSetIdleRequest {
++    /// byte 0
++    #[packed_field(bits = "0", ty = "enum")]
++    pub bm_request_type_direction: Direction,
++    #[packed_field(bits = "1..=2", ty = "enum")]
++    pub bm_request_type_kind: Type,
++    #[packed_field(bits = "3..=7", ty = "enum")]
++    pub bm_request_type_recipient: Recipient,
++    // byte 1
++    #[packed_field(bytes = "1", ty = "enum")]
++    pub b_request: HidRequestType,
++    // byte 2-3 (wValue)
++    #[packed_field(bytes = "2")]
++    pub report_id: u8,
++    #[packed_field(bytes = "3")]
++    pub duration: u8,
++    // byte 4-5 (wIndex)
++    #[packed_field(bytes = "4..=5", endian = "lsb")]
++    pub interface: Integer<u16, packed_bits::Bits<16>>,
++    // byte 6-7 (wLength)
++    #[packed_field(bytes = "6..=7", endian = "lsb")]
++    pub _unused: Integer<u16, packed_bits::Bits<16>>,
++}
++
++impl From<SetupRequest> for HidSetIdleRequest {
++    fn from(value: SetupRequest) -> Self {
++        let data = value.pack().unwrap();
++        HidSetIdleRequest::unpack(&data).unwrap()
++    }
++}
++
++/// HID report type
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum HidReportType {
++    Input = 0x01,
++    Output = 0x02,
++    Feature = 0x03,
++}
++
++/// SetReport request
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "8")]
++pub struct HidReportRequest {
++    /// byte 0
++    #[packed_field(bits = "0", ty = "enum")]
++    pub bm_request_type_direction: Direction,
++    #[packed_field(bits = "1..=2", ty = "enum")]
++    pub bm_request_type_kind: Type,
++    #[packed_field(bits = "3..=7", ty = "enum")]
++    pub bm_request_type_recipient: Recipient,
++    // byte 1
++    #[packed_field(bytes = "1", ty = "enum")]
++    pub b_request: HidRequestType,
++    // byte 2-3 (wValue)
++    #[packed_field(bytes = "2")]
++    pub report_id: u8,
++    #[packed_field(bytes = "3", ty = "enum")]
++    pub report_type: HidReportType,
++    // byte 4-5 (wIndex)
++    #[packed_field(bytes = "4..=5", endian = "lsb")]
++    pub interface: Integer<u16, packed_bits::Bits<16>>,
++    // byte 6-7 (wLength)
++    #[packed_field(bytes = "6..=7", endian = "lsb")]
++    pub report_length: Integer<u16, packed_bits::Bits<16>>,
++}
++
++impl From<SetupRequest> for HidReportRequest {
++    fn from(value: SetupRequest) -> Self {
++        let data = value.pack().unwrap();
++        HidReportRequest::unpack(&data).unwrap()
++    }
++}
++
++impl HidReportRequest {
++    pub fn new(report: &[u8]) -> Self {
++        Self {
++            bm_request_type_direction: Direction::In,
++            bm_request_type_kind: Type::Class,
++            bm_request_type_recipient: Recipient::Interface,
++            b_request: HidRequestType::GetReport,
++            report_id: 0,
++            report_type: HidReportType::Input,
++            interface: Integer::from_primitive(2), // TODO: don't hardcode this
++            report_length: Integer::from_primitive(report.len() as u16),
++        }
++    }
++}
++
++/// Subclass codes for HID descriptors
++pub enum HidSubclass {
++    None = 0x00,
++    Boot = 0x01,
++}
++
++/// A variety of protocols are supported HID devices. The bInterfaceProtocol
++/// member of an Interface descriptor only has meaning if the bInterfaceSubClass
++/// member declares that the device supports a boot interface, otherwise it is 0.
++pub enum InterfaceProtocol {
++    None = 0x00,
++    Keyboard = 0x01,
++    Mouse = 0x02,
++}
++
++/// Human Interface Device (HID) interface definition
++#[derive(Debug, Clone)]
++pub struct HidInterface {
++    pub iface: InterfaceDescriptor,
++    pub descriptor: HidDescriptor,
++    pub report_descriptors: Vec<&'static [u8]>,
++    pub report_descriptor_info: Vec<HidReportDescriptorInfo>,
++    pub endpoint_descriptors: Vec<EndpointDescriptor>,
++}
++
++impl HidInterface {
++    pub fn new() -> Self {
++        let iface = InterfaceDescriptor {
++            b_length: 9,
++            b_descriptor_type: super::DescriptorType::Interface as u8,
++            b_interface_number: 0,
++            b_alternate_setting: 0,
++            b_num_endpoints: 1,
++            b_interface_class: InterfaceClass::Hid,
++            b_interface_subclass: 0,
++            b_interface_protocol: 0,
++            i_interface: 0,
++        };
++
++        Self {
++            iface,
++            descriptor: HidDescriptor::new(),
++            report_descriptors: Vec::new(),
++            report_descriptor_info: Vec::new(),
++            endpoint_descriptors: Vec::new(),
++        }
++    }
++
++    /// Serialize the interface into bytes
++    pub fn pack_to_vec(&self) -> Result<Vec<u8>, PackingError> {
++        // Get the size of the total interface configuration to allocate the
++        // byte array to the correct size.
++        let size = self.get_size();
++        let mut result: Vec<u8> = Vec::with_capacity(size);
++
++        // Pack the interface
++        let mut bytes = self.iface.pack_to_vec()?;
++        result.append(&mut bytes);
++
++        // Pack the HID descriptor
++        let mut bytes = self.descriptor.pack_to_vec()?;
++        result.append(&mut bytes);
++
++        // Pack the report descriptors
++        for report_desc in self.report_descriptor_info.iter() {
++            let mut bytes = report_desc.pack_to_vec()?;
++            result.append(&mut bytes);
++        }
++
++        // Pack the endpoint descriptors
++        for endpoint_desc in self.endpoint_descriptors.iter() {
++            let mut bytes = endpoint_desc.pack_to_vec()?;
++            result.append(&mut bytes);
++        }
++
++        Ok(result)
++    }
++
++    /// Returns the byte serialized size of the interface
++    pub fn get_size(&self) -> usize {
++        // InterfaceDesc + HidDesc + (HidReportDesc * count) + (EndpointDesc * count)
++        9 + 6 + (3 * self.report_descriptor_info.len()) + (7 * self.endpoint_descriptors.len())
++    }
++
++    /// Returns the interface class
++    pub fn get_class(&self) -> InterfaceClass {
++        self.iface.b_interface_class
++    }
++
++    /// Set the interface number for this interface
++    pub fn set_interface_number(&mut self, num: u8) {
++        self.iface.b_interface_number = num;
++    }
++}
++
++impl Display for HidInterface {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        let mut text = vec![format!("{}", self.iface), format!("{}", self.descriptor)];
++        for desc in self.report_descriptor_info.iter() {
++            text.push(format!("{}", desc));
++        }
++        for desc in self.endpoint_descriptors.iter() {
++            text.push(format!("{}", desc));
++        }
++        write!(f, "{}", text.join("\n"))
++    }
++}
++
++impl Default for HidInterface {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// [Interface] builder for constructing an HID (Human Interface Device)
++/// interface descriptor.
++pub struct HidInterfaceBuilder {
++    iface: HidInterface,
++}
++
++impl HidInterfaceBuilder {
++    pub fn new() -> Self {
++        Self {
++            iface: HidInterface::default(),
++        }
++    }
++
++    /// Construct the new Interface configuration.
++    pub fn build(&self) -> Interface {
++        #[cfg(feature = "log")]
++        log::debug!("HID Interface: {}", self.iface);
++        Interface::Hid(self.iface.clone())
++    }
++
++    /// Set the interface subclass
++    pub fn subclass(&mut self, subclass: HidSubclass) -> &mut Self {
++        self.iface.iface.b_interface_subclass = subclass as u8;
++        self
++    }
++
++    /// Set the interface protocol
++    pub fn protocol(&mut self, protocol: InterfaceProtocol) -> &mut Self {
++        self.iface.iface.b_interface_protocol = protocol as u8;
++        self
++    }
++
++    /// Set the identifying country code of the localized hardware
++    pub fn country_code(&mut self, code: u8) -> &mut Self {
++        self.iface.descriptor.b_country_code = code;
++        self
++    }
++
++    /// Set the given report descriptor bytes on the interface
++    pub fn report_descriptor(&mut self, report_desc: &'static [u8]) -> &mut Self {
++        // Create a new report descriptor header
++        let size = report_desc.len();
++        let mut info = HidReportDescriptorInfo::new();
++        info.b_descriptor_type = DescriptorType::Report;
++        info.w_descriptor_length = Integer::from_primitive(size as u16);
++
++        // Add the header and descriptor data
++        self.iface.report_descriptors.push(report_desc);
++        self.iface.report_descriptor_info.push(info);
++
++        // Increment the number of descriptors in the interface
++        self.iface.descriptor.b_num_descriptors += 1;
++        self.iface.descriptor.b_length += 3; // Add to the total size
++
++        self
++    }
++
++    /// Add the given endpoint to the interface
++    pub fn endpoint_descriptor(&mut self, descriptor: EndpointDescriptor) -> &mut Self {
++        self.iface.endpoint_descriptors.push(descriptor);
++        self.iface.iface.b_num_endpoints = self.iface.endpoint_descriptors.len() as u8;
++        self
++    }
++}
++
++impl Default for HidInterfaceBuilder {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "6")]
++pub struct HidDescriptor {
++    /// Numeric expression that is the total size of the HID descriptor.
++    #[packed_field(bytes = "0")]
++    pub b_length: u8,
++    /// Constant name specifying type of HID descriptor.
++    #[packed_field(bytes = "1")]
++    pub b_descriptor_type: u8,
++    /// Numeric expression identifying the HID Class Specification release.
++    #[packed_field(bytes = "2..=3", endian = "lsb")]
++    pub bcd_hid: Integer<u16, packed_bits::Bits<16>>,
++    /// Numeric expression identifying country code of the localized hardware.
++    #[packed_field(bytes = "4")]
++    pub b_country_code: u8,
++    /// Numeric expression specifying the number of class descriptors (always
++    /// at least one i.e. Report descriptor.)
++    #[packed_field(bytes = "5")]
++    pub b_num_descriptors: u8,
++}
++
++impl HidDescriptor {
++    pub fn new() -> Self {
++        Self {
++            b_length: 6,
++            b_descriptor_type: 33,
++            bcd_hid: Integer::from_primitive(0x0110), // 1.10
++            b_country_code: 0,
++            b_num_descriptors: 0,
++        }
++    }
++}
++
++impl Default for HidDescriptor {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++#[derive(PrimitiveEnum_u8, Debug, Copy, Clone, PartialEq)]
++pub enum DescriptorType {
++    Report = 34,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "3")]
++pub struct HidReportDescriptorInfo {
++    #[packed_field(bytes = "0", ty = "enum")]
++    pub b_descriptor_type: DescriptorType,
++    #[packed_field(bytes = "1..=2", endian = "lsb")]
++    pub w_descriptor_length: Integer<u16, packed_bits::Bits<16>>,
++}
++
++impl HidReportDescriptorInfo {
++    pub fn new() -> Self {
++        Self {
++            b_descriptor_type: DescriptorType::Report,
++            w_descriptor_length: Integer::from_primitive(0),
++        }
++    }
++}
++
++impl Default for HidReportDescriptorInfo {
++    fn default() -> Self {
++        Self::new()
++    }
++}
+diff --git a/deps/virtual-usb-rs/src/usbip.rs b/deps/virtual-usb-rs/src/usbip.rs
+new file mode 100644
+index 0000000..6c887a5
+--- /dev/null
++++ b/deps/virtual-usb-rs/src/usbip.rs
+@@ -0,0 +1,420 @@
++use std::{
++    error::Error,
++    os::fd::{AsRawFd, BorrowedFd},
++    path::Path,
++};
++
++use libudev::{Context, Device};
++use packed_struct::prelude::*;
++
++use crate::usb::SetupRequest;
++
++pub const SYSFS_PATH_MAX: usize = 256;
++pub const SYSFS_BUS_ID_SIZE: usize = 32;
++pub const MAX_STATUS_NAME: usize = 18;
++pub const USBIP_CMD_SIZE: usize = 48;
++pub const USBIP_CMD_SUBMIT: u32 = 1;
++pub const USBIP_CMD_UNLINK: u32 = 2;
++pub const USBIP_RET_SUBMIT: u32 = 3;
++pub const USBIP_RET_UNLINK: u32 = 4;
++pub const USBIP_VHCI_BUS_TYPE: &str = "platform";
++pub const USBIP_VHCI_DEVICE_NAME: &str = "vhci_hcd.0";
++
++/// Request direction. This is always from the perspective of the host (i.e. host computer)
++#[derive(PrimitiveEnum_u32, Debug, Copy, Clone, PartialEq)]
++pub enum UsbIpDirection {
++    Out = 0,
++    In = 1,
++}
++
++/// Available USB Hub speeds
++pub enum HubSpeed {
++    High = 0,
++    Super = 1,
++}
++
++/// Available USB Speeds
++pub enum USBDeviceSpeed {
++    USBSpeedUnknown = 0,   /* enumerating */
++    USBSpeedLow = 1,       /* usb 1.1 */
++    USBSpeedFull = 2,      /* usb 1.1 */
++    USBSpeedHigh = 3,      /* usb 2.0 */
++    USBSpeedWireless = 4,  /* wireless (usb 2.5) */
++    USBSpeedSuper = 5,     /* usb 3.0 */
++    USBSpeedSuperPlus = 6, /* usb 3.1 */
++}
++
++/// Possible USBIP headers
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum USBIPCommandHeader {
++    CmdSubmit(USBIPHeaderCmdSubmit),
++    CmdUnlink(USBIPHeaderCmdUnlink),
++}
++
++impl USBIPCommandHeader {
++    /// Returns the USBIP header from the command header
++    pub fn get_header(&self) -> USBIPHeaderBasic {
++        match self {
++            USBIPCommandHeader::CmdSubmit(cmd) => cmd.base,
++            USBIPCommandHeader::CmdUnlink(cmd) => cmd.base,
++        }
++    }
++}
++
++/// Possible USBIP reply headers
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum USBIPReplyHeader {
++    RetSubmit(USBIPHeaderRetSubmit),
++    RetUnlink(USBIPHeaderRetUnlink),
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "48")]
++pub struct USBIPHeaderInit {
++    #[packed_field(bytes = "0..=19")]
++    pub base: USBIPHeaderBasic,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "48")]
++pub struct USBIPHeaderCmdSubmit {
++    /// usbip_header_basic, ‘command’ shall be 0x00000001
++    #[packed_field(bytes = "0..=19")]
++    pub base: USBIPHeaderBasic,
++    /// transfer_flags: possible values depend on the USBIP_URB transfer_flags.
++    /// Refer to include/uapi/linux/usbip.h and USB Request Block (URB). Refer
++    /// to usbip_pack_cmd_submit() and tweak_transfer_flags() in
++    /// drivers/usb/usbip/ usbip_common.c.
++    #[packed_field(bytes = "20..=23", endian = "msb")]
++    pub transfer_flags: Integer<u32, packed_bits::Bits<32>>,
++    /// transfer_buffer_length: use URB transfer_buffer_length
++    #[packed_field(bytes = "24..=27", endian = "msb")]
++    pub transfer_buffer_length: Integer<i32, packed_bits::Bits<32>>,
++    /// start_frame: use URB start_frame; initial frame for ISO transfer; shall
++    /// be set to 0 if not ISO transfer
++    #[packed_field(bytes = "28..=31", endian = "msb")]
++    pub start_frame: Integer<i32, packed_bits::Bits<32>>,
++    /// number_of_packets: number of ISO packets; shall be set to 0xffffffff if
++    /// not ISO transfer
++    #[packed_field(bytes = "32..=35", endian = "msb")]
++    pub number_of_packets: Integer<i32, packed_bits::Bits<32>>,
++    /// interval: maximum time for the request on the server-side host controller
++    #[packed_field(bytes = "36..=39", endian = "msb")]
++    pub interval: Integer<i32, packed_bits::Bits<32>>,
++    /// setup: data bytes for USB setup, filled with zeros if not used.
++    #[packed_field(bytes = "40..=47", endian = "msb")]
++    pub setup: SetupRequest,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "48")]
++pub struct USBIPHeaderRetSubmit {
++    /// usbip_header_basic, ‘command’ shall be 0x00000003
++    #[packed_field(bytes = "0..=19")]
++    pub base: USBIPHeaderBasic,
++    /// status: zero for successful URB transaction, otherwise some kind of
++    /// error happened.
++    #[packed_field(bytes = "20..=23", endian = "msb")]
++    pub status: Integer<i32, packed_bits::Bits<32>>,
++    /// actual_length: number of URB data bytes; use URB actual_length
++    #[packed_field(bytes = "24..=27", endian = "msb")]
++    pub actual_length: Integer<i32, packed_bits::Bits<32>>,
++    /// start_frame: use URB start_frame; initial frame for ISO transfer; shall
++    /// be set to 0 if not ISO transfer
++    #[packed_field(bytes = "28..=31", endian = "msb")]
++    pub start_frame: Integer<i32, packed_bits::Bits<32>>,
++    /// number_of_packets: number of ISO packets; shall be set to 0xffffffff if
++    /// not ISO transfer
++    #[packed_field(bytes = "32..=35", endian = "msb")]
++    pub number_of_packets: Integer<i32, packed_bits::Bits<32>>,
++    /// error_count
++    #[packed_field(bytes = "36..=39", endian = "msb")]
++    pub error_count: Integer<i32, packed_bits::Bits<32>>,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "48")]
++pub struct USBIPHeaderCmdUnlink {
++    #[packed_field(bytes = "0..=19")]
++    pub base: USBIPHeaderBasic,
++    #[packed_field(bytes = "20..=23", endian = "msb")]
++    pub seqnum: Integer<u32, packed_bits::Bits<32>>,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "48")]
++pub struct USBIPHeaderRetUnlink {
++    #[packed_field(bytes = "0..=19")]
++    pub base: USBIPHeaderBasic,
++    #[packed_field(bytes = "20..=23", endian = "msb")]
++    pub status: Integer<i32, packed_bits::Bits<32>>,
++}
++
++/// USBIP Header Basic
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "20")]
++pub struct USBIPHeaderBasic {
++    /// command
++    #[packed_field(bytes = "0..=3", endian = "msb")]
++    pub command: Integer<u32, packed_bits::Bits<32>>,
++    /// seqnum: sequential number that identifies requests and corresponding
++    /// responses; incremented per connection
++    #[packed_field(bytes = "4..=7", endian = "msb")]
++    pub seqnum: Integer<u32, packed_bits::Bits<32>>,
++    /// devid: specifies a remote USB device uniquely instead of busnum and
++    /// devnum; for client (request), this value is ((busnum << 16) | devnum);
++    /// for server (response), this shall be set to 0
++    #[packed_field(bytes = "8..=11", endian = "msb")]
++    pub devid: Integer<u32, packed_bits::Bits<32>>,
++    /// only used by client, for server this shall be 0
++    #[packed_field(bytes = "12..=15", endian = "msb", ty = "enum")]
++    pub direction: UsbIpDirection,
++    /// ep: endpoint number only used by client, for server this shall be 0; for
++    /// UNLINK, this shall be 0
++    #[packed_field(bytes = "16..=19", endian = "msb")]
++    pub ep: Integer<u32, packed_bits::Bits<32>>,
++}
++
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0")]
++pub struct USBDevice {
++    #[packed_field(bytes = "0..=255", element_size_bytes = "1", endian = "lsb")]
++    pub path: [u8; 256],
++    #[packed_field(bytes = "256..=287", element_size_bytes = "1", endian = "lsb")]
++    pub busid: [u8; 32],
++
++    #[packed_field(bytes = "288..=291", endian = "lsb")]
++    pub busnum: Integer<u32, packed_bits::Bits<32>>,
++    #[packed_field(bytes = "292..=295", endian = "lsb")]
++    pub devnum: Integer<u32, packed_bits::Bits<32>>,
++    #[packed_field(bytes = "296..=299", endian = "lsb")]
++    pub speed: Integer<u32, packed_bits::Bits<32>>,
++
++    #[packed_field(bytes = "300..=301", endian = "lsb")]
++    pub id_vendor: Integer<u16, packed_bits::Bits<16>>,
++    #[packed_field(bytes = "302..=303", endian = "lsb")]
++    pub id_product: Integer<u16, packed_bits::Bits<16>>,
++    #[packed_field(bytes = "304..=305", endian = "lsb")]
++    pub bcd_device: Integer<u16, packed_bits::Bits<16>>,
++
++    #[packed_field(bytes = "306")]
++    pub b_device_class: u8,
++    #[packed_field(bytes = "307")]
++    pub b_device_subclass: u8,
++    #[packed_field(bytes = "308")]
++    pub b_device_protocol: u8,
++    #[packed_field(bytes = "309")]
++    pub b_configuration_value: u8,
++    #[packed_field(bytes = "310")]
++    pub b_num_configurations: u8,
++    #[packed_field(bytes = "311")]
++    pub b_num_interfaces: u8,
++}
++
++/// Representation of a virtual USB port from the vhci-hcd "status" property
++#[derive(Debug, Clone, Default)]
++pub struct VirtualUsbPort {
++    pub hub: String,
++    pub port: u8,
++    pub status: u8,
++    pub speed: u8,
++    pub device: u32,
++    pub sock_fd: u32,
++    pub local_bus_id: String,
++}
++
++impl TryFrom<&str> for VirtualUsbPort {
++    type Error = &'static str;
++
++    /// Try to build a [VirtualUsbPort] from the given line of the "status"
++    /// property of the vhci-hcd device.
++    ///
++    /// E.g.
++    ///   hub port sta spd dev      sockfd local_busid
++    ///   hs  0000 004 000 00000000 000000 0-0
++    fn try_from(value: &str) -> Result<Self, Self::Error> {
++        let mut port = VirtualUsbPort::default();
++        let mut parts = value.split_whitespace();
++
++        // hub
++        let Some(hub) = parts.next().map(|part| part.to_string()) else {
++            return Err("Unable to parse hub value");
++        };
++        port.hub = hub;
++
++        // port
++        let Some(port_num) = parts.next().and_then(|num| num.parse::<u8>().ok()) else {
++            return Err("Unable to parse port number");
++        };
++        port.port = port_num;
++
++        // status
++        let Some(status) = parts.next().and_then(|value| value.parse::<u8>().ok()) else {
++            return Err("Unable to parse port status");
++        };
++        port.status = status;
++
++        // speed
++        let Some(speed) = parts.next().and_then(|spd| spd.parse::<u8>().ok()) else {
++            return Err("Unable to parse port speed");
++        };
++        port.speed = speed;
++
++        // dev
++        let Some(dev) = parts.next().and_then(|dev| dev.parse::<u32>().ok()) else {
++            return Err("Unable to parse port device");
++        };
++        port.device = dev;
++
++        // sockfd
++        let Some(fd) = parts.next().and_then(|fd| fd.parse::<u32>().ok()) else {
++            return Err("Unable to parse port socket file descriptor");
++        };
++        port.sock_fd = fd;
++
++        // local_busid
++        let Some(id) = parts.next().map(|id| id.to_string()) else {
++            return Err("Unable to parse local bus id");
++        };
++        port.local_bus_id = id;
++
++        Ok(port)
++    }
++}
++
++/// Driver for interfacing with the sysfs API for vhci-hcd.
++#[derive(Default)]
++pub struct Driver {
++    /* /sys/devices/platform/vhci_hcd */
++    hc_device: Option<Device>,
++    _n_controllers: i32,
++    n_ports: i32,
++}
++
++impl Driver {
++    pub fn new() -> Self {
++        Driver::default()
++    }
++
++    /// Open the vhci driver api
++    /// TODO: Create a driver per vhci-hcd controller
++    pub fn open(&mut self) -> Result<(), Box<dyn Error>> {
++        let context = Context::new()?;
++
++        // Open the hc device
++        let syspath = format!("/sys/devices/{USBIP_VHCI_BUS_TYPE}/{USBIP_VHCI_DEVICE_NAME}");
++        let syspath = Path::new(syspath.as_str());
++        let hc_device = Device::from_syspath(&context, syspath)?;
++        self.hc_device = Some(hc_device);
++
++        // Find the number of available ports
++        let nports = self.get_nports()?;
++        if nports <= 0 {
++            return Err("No available ports".into());
++        }
++        #[cfg(feature = "log")]
++        log::debug!("available ports: {nports}");
++        self.n_ports = nports;
++
++        Ok(())
++    }
++
++    /// Attach a given device to the given port
++    pub fn attach_device2(
++        &mut self,
++        port: u8,
++        sockfd: BorrowedFd,
++        devid: u32,
++        speed: u32,
++    ) -> Result<(), Box<dyn Error>> {
++        let Some(device) = self.hc_device.as_mut() else {
++            return Err("Device driver has not been opened".into());
++        };
++        let fd = sockfd.as_raw_fd();
++
++        // Create the content to send
++        let data = format!("{port} {fd} {devid} {speed}");
++        #[cfg(feature = "log")]
++        log::debug!("attach data: {data}");
++
++        // Attach the device
++        device.set_attribute_value("attach", data)?;
++        #[cfg(feature = "log")]
++        log::debug!("attached port: {port}");
++
++        Ok(())
++    }
++
++    /// Returns a list of all USB ports from the virtual USB hub
++    pub fn get_ports(&self) -> Result<Vec<VirtualUsbPort>, Box<dyn Error>> {
++        let Some(ref device) = self.hc_device else {
++            return Err("Device driver has not been opened".into());
++        };
++
++        // Read the "status" property and convert it to a string to parse
++        let result = device.attribute_value("status");
++        if result.is_none() {
++            return Err("Unable to find status attribute".into());
++        }
++        let status = result.unwrap().to_string_lossy().to_string();
++        #[cfg(feature = "log")]
++        log::debug!("Status: {status:?}");
++
++        // Prepare the vector of ports based on ports available
++        let nports = self.get_nports()?;
++        let mut ports = Vec::with_capacity(nports as usize);
++
++        // Parse each line of the status output and create a VirtualUsbPort
++        // E.g.
++        //   hub port sta spd dev      sockfd local_busid
++        //   hs  0000 004 000 00000000 000000 0-0
++        //   hs  0001 004 000 00000000 000000 0-0
++        //   ..
++        for line in status.lines() {
++            if line.starts_with("hub") {
++                continue;
++            }
++
++            let port = match VirtualUsbPort::try_from(line) {
++                Ok(port) => port,
++                Err(e) => {
++                    #[cfg(feature = "log")]
++                    log::warn!("Failed to parse port from status: {e:?}");
++                    continue;
++                }
++            };
++
++            #[cfg(feature = "log")]
++            log::debug!("Found port: {port:?}");
++            ports.push(port);
++        }
++
++        Ok(ports)
++    }
++
++    /// Returns the next available USB port on the virtual USB hub
++    pub fn get_next_port_number(&self) -> Result<u8, Box<dyn Error>> {
++        let ports = self.get_ports()?;
++        for port in ports {
++            if port.status == 4 {
++                return Ok(port.port);
++            }
++        }
++
++        Err("Unable to find available port".into())
++    }
++
++    /// Get the number of ports from the vhci device
++    fn get_nports(&self) -> Result<i32, Box<dyn Error>> {
++        let Some(ref device) = self.hc_device else {
++            return Err("Device driver has not been opened".into());
++        };
++        let result = device.attribute_value("nports");
++        if result.is_none() {
++            return Err("Unable to find nports attribute".into());
++        }
++        let nports = result.unwrap().to_string_lossy().to_string().parse()?;
++
++        Ok(nports)
++    }
++}
+diff --git a/deps/virtual-usb-rs/src/vhci_hcd.rs b/deps/virtual-usb-rs/src/vhci_hcd.rs
+new file mode 100644
+index 0000000..a0fb35a
+--- /dev/null
++++ b/deps/virtual-usb-rs/src/vhci_hcd.rs
+@@ -0,0 +1,11 @@
++use std::{error::Error, process::Command};
++
++/// Loads the vhci-hcd module
++pub fn load_vhci_hcd() -> Result<(), Box<dyn Error>> {
++    let status = Command::new("modprobe").arg("vhci-hcd").status()?;
++    if status.success() {
++        return Ok(());
++    }
++
++    Err("Failed to load vhci-hcd module".into())
++}
+diff --git a/deps/virtual-usb-rs/src/virtual_usb.rs b/deps/virtual-usb-rs/src/virtual_usb.rs
+new file mode 100644
+index 0000000..8dc1c2c
+--- /dev/null
++++ b/deps/virtual-usb-rs/src/virtual_usb.rs
+@@ -0,0 +1,1198 @@
++use std::{
++    error::Error,
++    io::{Read, Write},
++    os::fd::AsFd,
++    sync::atomic::{AtomicU64, Ordering},
++    sync::mpsc::{channel, Receiver, Sender, TryRecvError},
++    thread,
++};
++
++use packed_struct::{
++    types::{Integer, IntegerAsBytes, SizedInteger},
++    PackedStruct, PackedStructSlice, PrimitiveEnum,
++};
++use socketpair::{socketpair_stream, SocketpairStream};
++
++use crate::{
++    usb::{
++        hid::{HidDescriptorType, HidGetDescriptorRequest},
++        Configuration, DescriptorType, DeviceClass, DeviceDescriptor, DeviceQualifierDescriptor,
++        Interface, LangId, Recipient, SetupRequest, StandardRequest, StringDescriptor,
++        ENDPOINT_MAX_COUNT, SELF_POWERED,
++    },
++    usbip::{
++        Driver, USBDeviceSpeed, USBIPCommandHeader, USBIPHeaderBasic, USBIPHeaderCmdSubmit,
++        USBIPHeaderCmdUnlink, USBIPHeaderInit, USBIPHeaderRetSubmit, USBIPHeaderRetUnlink,
++        USBIPReplyHeader, UsbIpDirection, USBIP_CMD_SIZE, USBIP_CMD_SUBMIT, USBIP_CMD_UNLINK,
++        USBIP_RET_SUBMIT, USBIP_RET_UNLINK,
++    },
++};
++
++/// Errno a USB stall is reported with in a USB/IP RET_SUBMIT status.
++const EPIPE: i32 = 32;
++
++/// Unsupported standard requests already logged, one bit per recipient and
++/// request, indexed by direction (OUT, IN).
++static STALLED_REQUESTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
++
++/// Virtual USB Device descriptors
++#[derive(Debug, Clone)]
++pub struct Info {
++    pub device_desc: DeviceDescriptor,
++    pub device_qualifier_desc: DeviceQualifierDescriptor,
++    pub configs: Vec<Configuration>,
++    pub string_descs: Vec<StringDescriptor>,
++}
++
++/// Commands sent over usbip unix socket
++#[derive(Debug)]
++pub struct Command {
++    header: USBIPCommandHeader,
++    payload: Vec<u8>,
++}
++
++impl Command {
++    pub fn get_header(&self) -> USBIPHeaderBasic {
++        self.header.get_header()
++    }
++}
++
++/// Replies sent over usbip unix socket
++#[derive(Debug)]
++pub struct Reply {
++    header: USBIPReplyHeader,
++    payload: Vec<u8>,
++}
++
++impl Reply {
++    /// Create a new reply from the given transfer and data payload
++    pub fn from_xfer(xfer: Xfer, data: &[u8]) -> Self {
++        let cmd = xfer.cmd;
++        let header = cmd.base;
++
++        // Set the payload if this is an IN command (device -> host)
++        let mut payload = Vec::with_capacity(data.len());
++        if header.direction == UsbIpDirection::In {
++            payload = data.to_vec();
++        }
++
++        Self {
++            header: USBIPReplyHeader::RetSubmit(USBIPHeaderRetSubmit {
++                base: USBIPHeaderBasic {
++                    command: Integer::from_primitive(USBIP_RET_SUBMIT),
++                    seqnum: header.seqnum,
++                    devid: header.devid,
++                    direction: header.direction,
++                    ep: header.ep,
++                },
++                status: Integer::from_primitive(0),
++                actual_length: Integer::from_primitive(data.len() as i32),
++                start_frame: Integer::from_primitive(0),
++                number_of_packets: Integer::from_primitive(0),
++                error_count: Integer::from_primitive(0),
++            }),
++            payload,
++        }
++    }
++}
++
++/// USB Transfer
++#[derive(Debug, Clone)]
++pub struct Xfer {
++    /// Endpoint
++    pub ep: u8,
++    /// USB Transfer data
++    pub data: Vec<u8>,
++    /// Setup
++    cmd: USBIPHeaderCmdSubmit,
++}
++
++impl Xfer {
++    /// Returns the USB setup request for this transfer. If this in an IN
++    /// request, the setup request will be empty.
++    pub fn header(&self) -> Option<SetupRequest> {
++        if self.cmd.setup.is_empty() {
++            return None;
++        }
++        Some(self.cmd.setup)
++    }
++
++    /// Returns the direction of the transfer. OUT requests (host -> device)
++    /// mean that the host is writing data to the device, and IN requests
++    /// (device -> host) means the device has an opportunity to send data to the
++    /// host.
++    pub fn direction(&self) -> UsbIpDirection {
++        self.cmd.base.direction
++    }
++}
++
++/// Virtual USB Device
++#[derive(Debug)]
++pub struct VirtualUSBDevice {
++    /// Information about the virtual USB device
++    pub info: Info,
++    /// The virtual USB port number that this device is connected to
++    pub port: Option<u8>,
++    /// The currently active configuration descriptor
++    current_config: Option<Configuration>,
++    /// Sender for writing replies to the USBIP unix socket
++    replies: Option<Sender<Reply>>,
++    /// Receiver for reading commands from the USBIP unix socket
++    commands: Option<Receiver<Command>>,
++    /// Sender for sending stop signal to reader thread
++    stop_sender: Option<Sender<Sender<()>>>,
++}
++
++impl VirtualUSBDevice {
++    /// Create a new Virtual USB device with the given standard USB descriptors
++    pub fn new(info: Info) -> Self {
++        Self {
++            info,
++            port: None,
++            current_config: None,
++            replies: None,
++            commands: None,
++            stop_sender: None,
++        }
++    }
++
++    /// Start the VirtualUSBDevice
++    pub fn start(&mut self) -> Result<(), Box<dyn Error>> {
++        let bcd_usb = self.info.device_desc.bcd_usb.to_primitive();
++        let speed = VirtualUSBDevice::speed_from_bcd_usb(bcd_usb);
++
++        // Create a unix socket pair. One side is used by the vhci-hcd kernel
++        // module, and the other is used by the VirtualUSBDevice.
++        let (socket, vhci_hcd_socket) = socketpair_stream()?;
++        let fd = vhci_hcd_socket.as_fd();
++
++        // Open the vhci-hcd driver
++        let mut driver = Driver::new();
++        driver.open()?;
++
++        // Find the next available port on the virtual USB hub
++        let port = driver.get_next_port_number()?;
++        self.port = Some(port);
++
++        // Attach the device to the port
++        let devid = 1;
++        if let Err(e) = driver.attach_device2(port, fd, devid, speed) {
++            return Err(format!("Failed to attach device: {e:?}").into());
++        }
++
++        // Create a set of channels for communicating with the read/write threads
++        let (writer_tx, writer_rx) = channel();
++        self.replies = Some(writer_tx);
++        let (reader_tx, reader_rx) = channel();
++        self.commands = Some(reader_rx);
++        let (stop_tx, stop_rx) = channel();
++        self.stop_sender = Some(stop_tx);
++
++        // Spawn read and write threads
++        let read_socket = socket.try_clone()?;
++        thread::spawn(move || {
++            #[cfg(feature = "log")]
++            log::debug!("Spawning read handler");
++            let mut handler = ReadHandler::new(read_socket, reader_tx, stop_rx);
++            handler.run();
++        });
++        let write_socket = socket.try_clone()?;
++        thread::spawn(move || {
++            #[cfg(feature = "log")]
++            log::debug!("Spawning write handler");
++            let mut handler = WriteHandler::new(write_socket, writer_rx);
++            handler.run();
++        });
++
++        Ok(())
++    }
++
++    /// Tear down the virtual USB device
++    pub fn stop(&mut self) {
++        // Send a stop signal and wait for the read thread to stop
++        if let Some(stop_tx) = self.stop_sender.take() {
++            let (tx, rx) = channel();
++            if let Err(e) = stop_tx.send(tx) {
++                #[cfg(feature = "log")]
++                log::debug!("Failed to send stop signal: {e:?}");
++            } else {
++                thread::spawn(move || {
++                    #[cfg(feature = "log")]
++                    log::debug!("Waiting for read thread to stop");
++                    if let Err(e) = rx.recv() {
++                        #[cfg(feature = "log")]
++                        log::debug!("Failed to get response from read thread");
++                    }
++                });
++            }
++        }
++
++        // Drop the channels to force the read/write threads to stop
++        //self.replies = None;
++        //self.commands = None;
++    }
++
++    /// To handle USB transfers, call read(). Before read() returns,
++    /// VirtualUSBDevice will automatically handle standard USB requests
++    /// (such as GET_STATUS, GET_DESCRIPTOR, SET_CONFIGURATION requests, and all
++    /// IN transfers), and will only return from read() when there's an OUT
++    /// transfer that it can't handle itself. The returned Xfer object
++    /// represents the USB OUT transfer to be performed, and contains these
++    /// fields:
++    ///
++    ///  - ep: the transfer's endpoint
++    ///  - setupReq: if ep==0, the Setup packet
++    ///  - data: the payload data
++    ///  - len: the length of data
++    pub fn read(&mut self) -> Result<Option<Xfer>, Box<dyn Error>> {
++        let Some(commands) = self.commands.as_ref() else {
++            return Err("Device is not started".to_string().into());
++        };
++
++        // Check for any command messages from the read thread.
++        match commands.try_recv() {
++            Ok(cmd) => self.handle_command(&cmd),
++            Err(err) => match err {
++                TryRecvError::Empty => Ok(None),
++                TryRecvError::Disconnected => Err("Read thread stopped".to_string().into()),
++            },
++        }
++    }
++
++    /// Read from the virtual USB device in a blocking way.
++    /// To handle USB transfers, call read(). Before read() returns,
++    /// VirtualUSBDevice will automatically handle standard USB requests
++    /// (such as GET_STATUS, GET_DESCRIPTOR, SET_CONFIGURATION requests, and all
++    /// IN transfers), and will only return from read() when there's an OUT
++    /// transfer that it can't handle itself. The returned Xfer object
++    /// represents the USB OUT transfer to be performed, and contains these
++    /// fields:
++    ///
++    ///  - ep: the transfer's endpoint
++    ///  - setupReq: if ep==0, the Setup packet
++    ///  - data: the payload data
++    ///  - len: the length of data
++    pub fn blocking_read(&mut self) -> Result<Option<Xfer>, Box<dyn Error>> {
++        let Some(commands) = self.commands.as_ref() else {
++            return Err("Device is not started".to_string().into());
++        };
++
++        // Check for any command messages from the read thread.
++        match commands.recv() {
++            Ok(cmd) => self.handle_command(&cmd),
++            Err(_) => Err("read thread stopped".to_string().into()),
++        }
++    }
++
++    /// To write data to an IN endpoint, call write() with the endpoint, data,
++    /// and length.
++    pub fn write(&self, reply: Reply) -> Result<(), Box<dyn Error>> {
++        let Some(replies) = self.replies.as_ref() else {
++            return Err("Device is not started".to_string().into());
++        };
++        replies.send(reply)?;
++
++        Ok(())
++    }
++
++    /// Handle the given USB command. Standard USB transfers are automatically
++    /// handled. If it is not possible to handle, an [Xfer] will be returned
++    /// so it can be handled at another layer.
++    fn handle_command(&mut self, cmd: &Command) -> Result<Option<Xfer>, Box<dyn Error>> {
++        match cmd.header {
++            USBIPCommandHeader::CmdSubmit(header) => {
++                if header.base.ep.to_primitive() == 0 {
++                    self.handle_command_submit_ep0(cmd)
++                } else {
++                    self.handle_command_submit_epX(cmd)
++                }
++            }
++            USBIPCommandHeader::CmdUnlink(_) => {
++                self.handle_command_unlink(cmd)?;
++                Ok(None)
++            }
++        }
++    }
++
++    /// Handle command submit to endpoint 0. Endpoint 0 (zero), the default
++    /// endpoint, is always assumed to be a control endpoint and never has a
++    /// descriptor.
++    fn handle_command_submit_ep0(&mut self, cmd: &Command) -> Result<Option<Xfer>, Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("handle submit ep0");
++        let USBIPCommandHeader::CmdSubmit(header) = cmd.header else {
++            return Err("Invalid header for submit command".into());
++        };
++        let standard_type = header.setup.is_standard();
++
++        // Handle standard requests automatically
++        if standard_type {
++            self.handle_command_submit_ep0_standard_request(cmd, header.setup)?;
++            return Ok(None);
++        }
++
++        // Otherwise, handle as a regular endpoint command
++        if let Some(mut xfer) = self.handle_command_submit_epX(cmd)? {
++            // Populate the setupReq member, since it's always expected for ep==0
++            xfer.cmd = header;
++            return Ok(Some(xfer));
++        }
++
++        Ok(None)
++    }
++
++    /// Handle command submit to any other USB endpoint.
++    #[allow(non_snake_case)]
++    fn handle_command_submit_epX(&self, cmd: &Command) -> Result<Option<Xfer>, Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("handle submit epX");
++        let USBIPCommandHeader::CmdSubmit(header) = cmd.header else {
++            return Err("Invalid header for submit command".into());
++        };
++        match header.base.direction {
++            // OUT command (data from host->device)
++            UsbIpDirection::Out => self.handle_command_submit_epX_out(cmd),
++            // IN command (data from device->host)
++            UsbIpDirection::In => self.handle_command_submit_epX_in(cmd),
++        }
++    }
++
++    /// Handle command submit OUT to any other USB endpoint.
++    #[allow(non_snake_case)]
++    fn handle_command_submit_epX_out(&self, cmd: &Command) -> Result<Option<Xfer>, Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("handle submit epX OUT");
++        let USBIPCommandHeader::CmdSubmit(header) = cmd.header else {
++            return Err("Invalid header for submit command".into());
++        };
++        let ep_idx = header.base.ep.to_primitive();
++        #[cfg(feature = "log")]
++        log::debug!("handle submit epX OUT {ep_idx}");
++        if ep_idx >= ENDPOINT_MAX_COUNT as u32 {
++            return Err("Invalid endpoint index".into());
++        }
++
++        // Let host know that we received the data
++        self.reply(cmd, &[], cmd.payload.len() as i32)?;
++        let xfer = Xfer {
++            // TODO: Double check this
++            ep: ep_idx as u8,
++            // TODO: Can we move?
++            data: cmd.payload.clone(),
++            cmd: header,
++        };
++
++        Ok(Some(xfer))
++    }
++
++    /// Handle command submit IN to any other USB endpoint.
++    #[allow(non_snake_case)]
++    fn handle_command_submit_epX_in(&self, cmd: &Command) -> Result<Option<Xfer>, Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("handle submit epX IN");
++        let USBIPCommandHeader::CmdSubmit(header) = cmd.header else {
++            return Err("Invalid header for submit command".into());
++        };
++        let ep_idx = header.base.ep.to_primitive();
++        #[cfg(feature = "log")]
++        log::debug!("handle submit epX IN {ep_idx}");
++        if ep_idx >= ENDPOINT_MAX_COUNT as u32 {
++            return Err("Invalid endpoint index".into());
++        }
++
++        // This is an IN transfer that must be handled by user code
++        let xfer = Xfer {
++            ep: ep_idx as u8,
++            data: cmd.payload.clone(),
++            cmd: header,
++        };
++
++        Ok(Some(xfer))
++    }
++
++    /// Handle unlinking
++    fn handle_command_unlink(&self, cmd: &Command) -> Result<(), Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("handle unlink");
++        let USBIPCommandHeader::CmdUnlink(_) = cmd.header else {
++            return Err("Invalid header for unlink command".into());
++        };
++
++        // TODO: Do we need to do more?
++
++        let status = -104; // 104 == ECONNRESET
++        self.reply(cmd, &[], status)
++    }
++
++    /// Handle standard requests to endpoint zero
++    fn handle_command_submit_ep0_standard_request(
++        &mut self,
++        cmd: &Command,
++        req: SetupRequest,
++    ) -> Result<(), Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("handle submit ep0 standard request");
++        let USBIPCommandHeader::CmdSubmit(header) = cmd.header else {
++            return Err("Invalid header for submit command".into());
++        };
++
++        // Handle the request based on recipient
++        let direction = header.base.direction;
++        let recipient = req.bm_request_type_recipient;
++        match recipient {
++            Recipient::Device => {
++                self.handle_command_submit_ep0_standard_request_for_device(cmd, req, direction)
++            }
++            Recipient::Interface => {
++                self.handle_command_submit_ep0_standard_request_for_iface(cmd, req, direction)
++            }
++            Recipient::Endpoint => {
++                self.handle_command_submit_ep0_standard_request_for_endpoint(cmd, req, direction)
++            }
++            Recipient::Other => self.reply_stall(cmd, &req),
++        }
++    }
++
++    /// Handle standard endpoint requests to endpoint zero
++    fn handle_command_submit_ep0_standard_request_for_endpoint(
++        &mut self,
++        cmd: &Command,
++        req: SetupRequest,
++        direction: UsbIpDirection,
++    ) -> Result<(), Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("handle submit ep0 standard request for endpoint");
++
++        match (direction, req.b_request) {
++            // Our endpoints never halt: status is always 0.
++            (UsbIpDirection::In, StandardRequest::GetStatus) => {
++                let mut data = vec![0u8, 0u8];
++                data.truncate(req.w_length.to_primitive() as usize);
++                self.reply(cmd, data.as_slice(), 0)?;
++                Ok(())
++            }
++            // Clearing ENDPOINT_HALT (feature 0) on an endpoint that never halts
++            // succeeds.
++            (UsbIpDirection::Out, StandardRequest::ClearFeature)
++                if req.w_value.to_primitive() == 0 =>
++            {
++                self.reply(cmd, vec![].as_slice(), 0)?;
++                Ok(())
++            }
++            _ => self.reply_stall(cmd, &req),
++        }
++    }
++
++    /// Handle standard device requests to endpoint zero
++    fn handle_command_submit_ep0_standard_request_for_device(
++        &mut self,
++        cmd: &Command,
++        req: SetupRequest,
++        direction: UsbIpDirection,
++    ) -> Result<(), Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("handle submit ep0 standard request for device");
++        let USBIPCommandHeader::CmdSubmit(header) = cmd.header else {
++            return Err("Invalid header for submit command".into());
++        };
++
++        // Handle the command based on the direction
++        match direction {
++            // IN command (data from device->host)
++            UsbIpDirection::In => match req.b_request {
++                StandardRequest::GetStatus => {
++                    #[cfg(feature = "log")]
++                    log::debug!("USB Request: GetStatus");
++                    let Some(config) = self.current_config.as_ref() else {
++                        return Err("No active configuration".to_string().into());
++                    };
++                    let mut reply = 0;
++                    let bm_attributes = config.conf_desc.bm_attributes;
++
++                    // If self-powered, bit 0 is 1
++                    let self_powered = bm_attributes & SELF_POWERED;
++                    if self_powered == 1 {
++                        reply |= 1;
++                    }
++                    let data: [u8; 2] = (reply as i16).to_msb_bytes();
++
++                    // Write the reply
++                    self.reply(cmd, &data, 0)?;
++                    Ok(())
++                }
++                StandardRequest::GetDescriptor => {
++                    #[cfg(feature = "log")]
++                    log::debug!("USB Request: GetDescriptor");
++                    // Get the descriptor type
++                    let desc_type = (req.w_value.to_primitive() & 0xFF00) >> 8;
++                    let Some(desc_type) = DescriptorType::from_primitive(desc_type as u8) else {
++                        return self.reply_stall(cmd, &req);
++                    };
++                    let desc_idx = req.w_value.to_primitive() & 0x00FF;
++                    let desc_idx = desc_idx as usize;
++
++                    // Get the reply data based on the descriptor type
++                    let mut data = match desc_type {
++                        DescriptorType::Device => {
++                            #[cfg(feature = "log")]
++                            log::debug!("USB request GetDescriptor Device");
++                            #[cfg(feature = "log")]
++                            log::debug!("Device: {}", self.info.device_desc);
++                            self.info.device_desc.pack_to_vec()?
++                        }
++                        DescriptorType::Configuration => {
++                            #[cfg(feature = "log")]
++                            log::debug!("USB request GetDescriptor Configuration {desc_idx}");
++                            let Some(config_desc) = self.info.configs.get(desc_idx) else {
++                                return self.reply_stall(cmd, &req);
++                            };
++                            let config = config_desc as &Configuration;
++                            #[cfg(feature = "log")]
++                            log::debug!("Config: {config}");
++                            config.pack_to_vec()?
++                        }
++                        DescriptorType::String => {
++                            #[cfg(feature = "log")]
++                            log::debug!("USB request GetDescriptor String {desc_idx}");
++                            let Some(string_desc) = self.info.string_descs.get(desc_idx) else {
++                                return self.reply_stall(cmd, &req);
++                            };
++                            let string_desc = string_desc as &StringDescriptor;
++                            #[cfg(feature = "log")]
++                            log::debug!("Got string: {}", string_desc.to_string());
++                            string_desc.pack_to_vec()?
++                        }
++                        DescriptorType::DeviceQualifier => {
++                            #[cfg(feature = "log")]
++                            log::debug!("USB request GetDescriptor DeviceQualifier");
++                            self.info.device_qualifier_desc.pack_to_vec()?
++                        }
++                        DescriptorType::Debug => {
++                            #[cfg(feature = "log")]
++                            log::debug!("USB request GetDescriptor Debug");
++                            vec![]
++                        }
++                        _ => {
++                            // Unsupported descriptor type
++                            return self.reply_stall(cmd, &req);
++                        }
++                    };
++
++                    // Get the status of the reply
++                    let status = if data.is_empty() { 1 } else { 0 };
++
++                    // Truncate the data to the expected length
++                    data.truncate(req.w_length.to_primitive() as usize);
++
++                    // Write the reply
++                    self.reply(cmd, data.as_slice(), status)?;
++                    Ok(())
++                }
++                StandardRequest::SetConfiguration => {
++                    #[cfg(feature = "log")]
++                    log::debug!("USB Request: SetConfiguration");
++                    let config_val = req.w_value.to_primitive() & 0x00FF;
++                    let mut ok = false;
++                    for config in self.info.configs.iter() {
++                        if config_val as u8 == config.conf_desc.b_configuration_value {
++                            // TODO: Don't copy
++                            self.current_config = Some(config.clone());
++                            ok = true;
++                        }
++                    }
++                    if !ok {
++                        return Err(format!("Invalid Configuration value: {config_val}").into());
++                    }
++
++                    // Write the reply
++                    self.reply(cmd, vec![].as_slice(), 0)?;
++                    Ok(())
++                }
++                StandardRequest::GetConfiguration => {
++                    #[cfg(feature = "log")]
++                    log::debug!("USB Request: GetConfiguration");
++                    // bConfigurationValue of the active configuration, or 0
++                    // while the device is not configured.
++                    let value = self
++                        .current_config
++                        .as_ref()
++                        .map(|config| config.conf_desc.b_configuration_value)
++                        .unwrap_or(0);
++                    let mut data = vec![value];
++                    data.truncate(req.w_length.to_primitive() as usize);
++
++                    // Write the reply
++                    self.reply(cmd, data.as_slice(), 0)?;
++                    Ok(())
++                }
++                _ => self.reply_stall(cmd, &req),
++            },
++
++            // OUT command (data from host->device)
++            UsbIpDirection::Out => {
++                let payload_len = header.transfer_buffer_length.to_primitive();
++                if payload_len != 0 {
++                    return Err("Unexpected payload for EP0 standard request".into());
++                }
++
++                match req.b_request {
++                    StandardRequest::SetConfiguration => {
++                        #[cfg(feature = "log")]
++                        log::debug!("USB Request: SetConfiguration");
++                        let config_val = req.w_value.to_primitive() & 0x00FF;
++                        let mut ok = false;
++                        for config in self.info.configs.iter() {
++                            if config_val as u8 == config.conf_desc.b_configuration_value {
++                                // TODO: Don't copy
++                                self.current_config = Some(config.clone());
++                                ok = true;
++                            }
++                        }
++                        if !ok {
++                            return Err(format!("Invalid Configuration value: {config_val}").into());
++                        }
++
++                        // Write the reply
++                        self.reply(cmd, vec![].as_slice(), 0)?;
++                        Ok(())
++                    }
++                    _ => self.reply_stall(cmd, &req),
++                }
++            }
++        }
++    }
++
++    /// Handle standard device requests to endpoint zero
++    fn handle_command_submit_ep0_standard_request_for_iface(
++        &mut self,
++        cmd: &Command,
++        req: SetupRequest,
++        direction: UsbIpDirection,
++    ) -> Result<(), Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("handle submit ep0 standard request for interface");
++
++        match direction {
++            // IN command (data from device->host)
++            UsbIpDirection::In => match req.b_request {
++                StandardRequest::GetDescriptor => {
++                    #[cfg(feature = "log")]
++                    log::debug!("USB Request: GetDescriptor");
++                    // Get the interface descriptor this request is for
++                    let Some(config) = self.current_config.as_ref() else {
++                        let err = "No current configuration set to get interface descriptor";
++                        return Err(err.into());
++                    };
++
++                    // Get the interface descriptor from the config
++                    let iface_idx = req.w_index.to_primitive() as usize;
++                    let Some(iface) = config.interfaces.get(iface_idx) else {
++                        let err = format!("No interface exists in config with index {iface_idx}");
++                        return Err(err.into());
++                    };
++
++                    // Handle the request based on the interface type
++                    match iface {
++                        Interface::Hid(hid_iface) => {
++                            let hid_req = HidGetDescriptorRequest::from(req);
++                            #[cfg(feature = "log")]
++                            log::debug!("GetDescriptor for HID: {hid_req}");
++                            let desc_idx = hid_req.b_descriptor_index as usize;
++
++                            // Handle the request based on type
++                            match hid_req.b_descriptor_type {
++                                HidDescriptorType::Hid => self.reply_stall(cmd, &req),
++                                HidDescriptorType::Report => {
++                                    let Some(desc) = hid_iface.report_descriptors.get(desc_idx)
++                                    else {
++                                        let err = format!(
++                                            "No report descriptor exists with index {desc_idx}"
++                                        );
++                                        return Err(err.into());
++                                    };
++
++                                    // Write the reply
++                                    self.reply(cmd, desc, 0)?;
++                                    Ok(())
++                                }
++                                HidDescriptorType::Physical => self.reply_stall(cmd, &req),
++                            }
++                        }
++                    }
++                }
++                StandardRequest::GetInterface => {
++                    #[cfg(feature = "log")]
++                    log::debug!("USB Request: GetInterface");
++                    // Every interface only has alternate setting 0.
++                    let mut data = vec![0u8];
++                    data.truncate(req.w_length.to_primitive() as usize);
++
++                    // Write the reply
++                    self.reply(cmd, data.as_slice(), 0)?;
++                    Ok(())
++                }
++                _ => self.reply_stall(cmd, &req),
++            },
++            // OUT command (data from host->device)
++            UsbIpDirection::Out => self.reply_stall(cmd, &req),
++        }
++    }
++
++    /// Answer a standard request this device does not support the way a real
++    /// device does: with a stall on endpoint zero. USB/IP carries the stall as
++    /// -EPIPE in the RET_SUBMIT status. Returning an error instead would stop
++    /// the whole device.
++    fn reply_stall(&self, cmd: &Command, req: &SetupRequest) -> Result<(), Box<dyn Error>> {
++        let USBIPCommandHeader::CmdSubmit(submit) = cmd.header else {
++            return Err("Invalid header for submit command".into());
++        };
++        let Some(replies) = self.replies.as_ref() else {
++            return Err("Write thread is not running to send replies".into());
++        };
++        let header = submit.base;
++
++        // Note each unsupported request once, not on every packet.
++        let request = req.b_request.to_primitive() as u32;
++        let recipient = req.bm_request_type_recipient.to_primitive() as u32;
++        let bit = 1u64 << ((recipient & 0x3) * 16 + (request & 0xF));
++        let seen = &STALLED_REQUESTS[(header.direction == UsbIpDirection::In) as usize];
++        if seen.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
++            #[cfg(feature = "log")]
++            log::warn!(
++                "Stalling unsupported standard request {:?} for {:?} ({:?})",
++                req.b_request,
++                req.bm_request_type_recipient,
++                header.direction
++            );
++            #[cfg(not(feature = "log"))]
++            eprintln!(
++                "virtual-usb: stalling unsupported standard request {:?} for {:?} ({:?})",
++                req.b_request, req.bm_request_type_recipient, header.direction
++            );
++        }
++
++        let reply = Reply {
++            header: USBIPReplyHeader::RetSubmit(USBIPHeaderRetSubmit {
++                base: USBIPHeaderBasic {
++                    command: Integer::from_primitive(USBIP_RET_SUBMIT),
++                    seqnum: header.seqnum,
++                    devid: header.devid,
++                    direction: header.direction,
++                    ep: header.ep,
++                },
++                status: Integer::from_primitive(-EPIPE),
++                actual_length: Integer::from_primitive(0),
++                start_frame: Integer::from_primitive(0),
++                number_of_packets: Integer::from_primitive(0),
++                error_count: Integer::from_primitive(0),
++            }),
++            payload: Vec::new(),
++        };
++        replies.send(reply)?;
++
++        Ok(())
++    }
++
++    /// Reply to the given command and write it to the USBIP unix socket.
++    fn reply(&self, cmd: &Command, data: &[u8], status: i32) -> Result<(), Box<dyn Error>> {
++        // Get the write channel to send replies
++        let Some(replies) = self.replies.as_ref() else {
++            return Err("Write thread is not running to send replies".into());
++        };
++
++        // Get the base header from the command
++        let header = match cmd.header {
++            USBIPCommandHeader::CmdSubmit(submit) => submit.base,
++            USBIPCommandHeader::CmdUnlink(unlink) => unlink.base,
++        };
++
++        // Build a reply based on the type of command
++        let reply = match header.command.to_primitive() {
++            USBIP_CMD_SUBMIT => {
++                // Validate our arguments for SUBMIT replies:
++                //   - For IN transfers, either we're sending data (len>0) and have a
++                //   valid data pointer
++                //     (data!=null), or we're not sending data (len==0)
++                //   - For OUT transfers, we can't respond with any data, but the `len`
++                //   argument is used
++                //     to populate `actual_length` -- the amount of data sent to the
++                //     device
++                match header.direction {
++                    UsbIpDirection::In => {
++                        if data.is_empty() {
++                            #[cfg(feature = "log")]
++                            log::warn!("No data to send IN reply");
++                        }
++                    }
++                    UsbIpDirection::Out => {
++                        // TODO: Double check this
++                    }
++                }
++
++                // Set the payload if this is an IN command
++                let mut payload = Vec::with_capacity(data.len());
++                if header.direction == UsbIpDirection::In {
++                    payload = data.to_vec();
++                }
++
++                // Build a reply
++                Reply {
++                    header: USBIPReplyHeader::RetSubmit(USBIPHeaderRetSubmit {
++                        base: USBIPHeaderBasic {
++                            command: Integer::from_primitive(USBIP_RET_SUBMIT),
++                            seqnum: header.seqnum,
++                            devid: header.devid,
++                            direction: header.direction,
++                            ep: header.ep,
++                        },
++                        status: Integer::from_primitive(0),
++                        actual_length: Integer::from_primitive(data.len() as i32),
++                        start_frame: Integer::from_primitive(0),
++                        number_of_packets: Integer::from_primitive(0),
++                        error_count: Integer::from_primitive(0),
++                    }),
++                    payload,
++                }
++            }
++            USBIP_CMD_UNLINK => Reply {
++                header: USBIPReplyHeader::RetUnlink(USBIPHeaderRetUnlink {
++                    base: USBIPHeaderBasic {
++                        command: Integer::from_primitive(USBIP_RET_UNLINK),
++                        seqnum: header.seqnum,
++                        devid: header.devid,
++                        direction: header.direction,
++                        ep: header.ep,
++                    },
++                    status: Integer::from_primitive(status),
++                }),
++                payload: Vec::with_capacity(0),
++            },
++            _ => return Err("Unknown command to reply to".into()),
++        };
++
++        // Send the reply to the write thread
++        replies.send(reply)?;
++
++        Ok(())
++    }
++
++    /// Returns the USB speed from the given bcdUSB value in the device
++    /// descriptor.
++    fn speed_from_bcd_usb(bcd_usb: u16) -> u32 {
++        match bcd_usb {
++            0x0100 => USBDeviceSpeed::USBSpeedFull as u32,
++            0x0110 => USBDeviceSpeed::USBSpeedFull as u32,
++            0x0200 => USBDeviceSpeed::USBSpeedHigh as u32,
++            0x0300 => USBDeviceSpeed::USBSpeedSuper as u32,
++            0x0310 => USBDeviceSpeed::USBSpeedSuperPlus as u32,
++            0x0320 => USBDeviceSpeed::USBSpeedSuperPlus as u32,
++            _ => USBDeviceSpeed::USBSpeedUnknown as u32,
++        }
++    }
++}
++
++/// [WriteHandler] waits for write commands from the [VirtualUSBDevice] and
++/// writes the data to the usbip socket.
++struct WriteHandler {
++    socket: SocketpairStream,
++    virt_device: Receiver<Reply>,
++}
++
++impl WriteHandler {
++    fn new(socket: SocketpairStream, device: Receiver<Reply>) -> Self {
++        Self {
++            socket,
++            virt_device: device,
++        }
++    }
++
++    /// Run the write handler
++    fn run(&mut self) {
++        loop {
++            // Wait for writes from the virtual USB device.
++            let reply = match self.virt_device.recv() {
++                Ok(msg) => msg,
++                Err(_) => {
++                    #[cfg(feature = "log")]
++                    log::debug!("Channel closed. Stopping write handler.");
++                    break;
++                }
++            };
++
++            // Write the reply to the unix socket
++            if let Err(e) = self.write(reply) {
++                #[cfg(feature = "log")]
++                log::debug!("Error writing reply: {e:?}");
++                break;
++            }
++        }
++    }
++
++    /// Write the given reply to the unix socket
++    fn write(&mut self, reply: Reply) -> Result<(), Box<dyn Error>> {
++        #[cfg(feature = "log")]
++        log::debug!("Got reply to write");
++        // Write the message header to the socket
++        let result = match reply.header {
++            USBIPReplyHeader::RetSubmit(submit) => {
++                #[cfg(feature = "log")]
++                log::debug!("Write: {submit}");
++                self.socket.write(&submit.pack()?)
++            }
++            USBIPReplyHeader::RetUnlink(unlink) => {
++                #[cfg(feature = "log")]
++                log::debug!("Write: {unlink}");
++                self.socket.write(&unlink.pack()?)
++            }
++        };
++        if let Err(e) = result {
++            return Err(format!("Failed to write message header: {e:?}").into());
++        }
++        if reply.payload.is_empty() {
++            return Ok(());
++        }
++
++        // Write the message payload to the socket if one exists
++        #[cfg(feature = "log")]
++        log::debug!("Writing payload with size: {}", reply.payload.len());
++        #[cfg(feature = "log")]
++        log::debug!("Payload: {:x?}", reply.payload.as_slice());
++        match self.socket.write(reply.payload.as_slice()) {
++            Ok(bytes_written) => {
++                #[cfg(feature = "log")]
++                log::debug!("Wrote {bytes_written} bytes")
++            }
++            Err(e) => {
++                return Err(format!("Failed to write message payload: {e:?}").into());
++            }
++        }
++
++        Ok(())
++    }
++}
++
++/// [ReadHandler] handles reading data from the usbip socket and sending it
++/// to the [VirtualUSBDevice].
++struct ReadHandler {
++    socket: SocketpairStream,
++    virt_device: Sender<Command>,
++    stop_rx: Receiver<Sender<()>>,
++}
++
++impl ReadHandler {
++    fn new(
++        socket: SocketpairStream,
++        device: Sender<Command>,
++        stop_rx: Receiver<Sender<()>>,
++    ) -> Self {
++        Self {
++            socket,
++            virt_device: device,
++            stop_rx,
++        }
++    }
++
++    /// Run the read handler
++    fn run(&mut self) {
++        loop {
++            // Check to see if the thread should stop
++            match self.stop_rx.try_recv() {
++                Ok(tx) => {
++                    if let Err(e) = tx.send(()) {
++                        #[cfg(feature = "log")]
++                        log::debug!("Failed to send stop confirmation");
++                    }
++                    break;
++                }
++                Err(e) => match e {
++                    TryRecvError::Empty => (),
++                    TryRecvError::Disconnected => {
++                        #[cfg(feature = "log")]
++                        log::debug!("Channel closed. Stopping read handler.");
++                    }
++                },
++            }
++
++            // Read commands from the unix socket
++            let cmd = match self.read() {
++                Ok(cmd) => cmd,
++                Err(e) => {
++                    #[cfg(feature = "log")]
++                    log::debug!("Error reading commands: {e:?}");
++                    break;
++                }
++            };
++
++            // Send the command to the virtual USB device
++            if self.virt_device.send(cmd).is_err() {
++                #[cfg(feature = "log")]
++                log::debug!("Channel closed. Stopping read handler.");
++                break;
++            }
++        }
++    }
++
++    /// Read messages from the unix socket
++    fn read(&mut self) -> Result<Command, Box<dyn Error>> {
++        // Read data from the device into a buffer
++        let mut buf = [0; USBIP_CMD_SIZE];
++
++        // Read commands from the socket
++        if let Err(e) = self.socket.read_exact(&mut buf) {
++            return Err(format!("Failed to read from VHCI-HCD socket: {e:?}").into());
++        }
++
++        let header = USBIPHeaderInit::unpack(&buf)?;
++        #[cfg(feature = "log")]
++        log::debug!("Got header: {header:?}");
++
++        // Unpack the appropriate header based on the command
++        let header = match header.base.command.to_primitive() {
++            USBIP_CMD_SUBMIT => USBIPCommandHeader::CmdSubmit(USBIPHeaderCmdSubmit::unpack(&buf)?),
++            USBIP_CMD_UNLINK => USBIPCommandHeader::CmdUnlink(USBIPHeaderCmdUnlink::unpack(&buf)?),
++            _ => {
++                let cmd_num = header.base.command.to_primitive();
++                let err = format!("Unknown USBIP command: {cmd_num}");
++                return Err(err.into());
++            }
++        };
++
++        // TODO: Remove this
++        #[cfg(feature = "log")]
++        log::debug!("Read command from socket");
++        match header {
++            USBIPCommandHeader::CmdSubmit(header) => {
++                #[cfg(feature = "log")]
++                log::debug!("{header}");
++                if !header.setup.is_empty() {
++                    #[cfg(feature = "log")]
++                    log::debug!("{}", header.setup);
++                }
++            }
++            USBIPCommandHeader::CmdUnlink(header) => {
++                #[cfg(feature = "log")]
++                log::debug!("{header}");
++            }
++        }
++
++        // Build the command based on the header
++        let mut cmd = match header {
++            USBIPCommandHeader::CmdSubmit(submit) => {
++                // Set the payload length if this is data coming from the host
++                let mut payload_length = 0;
++                if submit.base.direction == UsbIpDirection::Out {
++                    payload_length = submit.transfer_buffer_length.to_primitive() as usize;
++                }
++                Command {
++                    header,
++                    payload: Vec::with_capacity(payload_length),
++                }
++            }
++            USBIPCommandHeader::CmdUnlink(_) => Command {
++                header,
++                payload: Vec::with_capacity(0),
++            },
++        };
++
++        // Read the payload if one exists
++        let payload_size = cmd.payload.capacity();
++        if payload_size > 0 {
++            #[cfg(feature = "log")]
++            log::debug!("Reading payload with size: {}", payload_size);
++            cmd.payload.resize(payload_size, 0);
++            let payload_buf = cmd.payload.as_mut_slice();
++            self.socket.read_exact(payload_buf)?;
++        }
++        #[cfg(feature = "log")]
++        log::debug!("Cmd: {cmd:?}");
++
++        Ok(cmd)
++    }
++}
++
++/// [VirtualUSBDevice] builder for constructing a new custom virtual USB device
++pub struct VirtualUSBDeviceBuilder {
++    info: Info,
++}
++
++impl VirtualUSBDeviceBuilder {
++    /// Create a new virtual usb device builder
++    pub fn new(vendor_id: u16, product_id: u16) -> Self {
++        Self {
++            info: Info {
++                device_desc: DeviceDescriptor::new(vendor_id, product_id),
++                device_qualifier_desc: DeviceQualifierDescriptor::new(),
++                configs: Vec::new(),
++                string_descs: Vec::new(),
++            },
++        }
++    }
++
++    /// Construct the new virtual USB device
++    pub fn build(&self) -> VirtualUSBDevice {
++        VirtualUSBDevice::new(self.info.clone())
++    }
++
++    /// Set the device class for the device
++    pub fn class(&mut self, class: DeviceClass) -> &mut Self {
++        self.info.device_desc.b_device_class = class as u8;
++        self
++    }
++
++    /// Set the device subclass for the device
++    pub fn subclass(&mut self, subclass: u8) -> &mut Self {
++        self.info.device_desc.b_device_sub_class = subclass;
++        self
++    }
++
++    /// Add the given supported languages
++    pub fn supported_langs(&mut self, langs: Vec<LangId>) -> &mut Self {
++        self.info.string_descs.insert(0, langs.into());
++        self
++    }
++
++    /// Add the given configuration
++    pub fn configuration(&mut self, config: Configuration) -> &mut Self {
++        self.info.configs.push(config);
++        self.info.device_desc.b_num_configurations = self.info.configs.len() as u8;
++        self
++    }
++
++    /// Set the manufacturer string for the device
++    pub fn manufacturer(&mut self, manufacturer: &str) -> &mut Self {
++        let idx = self.info.string_descs.len();
++        self.info.string_descs.push(manufacturer.into());
++        self.info.device_desc.i_manufacturer = idx as u8;
++        self
++    }
++
++    /// Set the product string for the device
++    pub fn product(&mut self, product: &str) -> &mut Self {
++        let idx = self.info.string_descs.len();
++        self.info.string_descs.push(product.into());
++        self.info.device_desc.i_product = idx as u8;
++        self
++    }
++
++    /// Set the serial number string for the device
++    pub fn serial(&mut self, serial: &str) -> &mut Self {
++        let idx = self.info.string_descs.len();
++        self.info.string_descs.push(serial.into());
++        self.info.device_desc.i_serial_number = idx as u8;
++        self
++    }
++
++    /// Add the given string descriptors (max 127 bytes each)
++    pub fn strings(&mut self, strings: Vec<&str>) -> &mut Self {
++        for string in strings {
++            self.info.string_descs.push(string.into());
++        }
++        self
++    }
++
++    /// Set the device's max packet size
++    pub fn max_packet_size(&mut self, size: u8) -> &mut Self {
++        self.info.device_desc.b_max_packet_size_0 = size;
++        self
++    }
++}

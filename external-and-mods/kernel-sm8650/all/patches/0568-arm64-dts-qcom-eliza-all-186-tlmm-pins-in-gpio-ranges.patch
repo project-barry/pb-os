@@ -1,0 +1,23 @@
+From: lavachemist <48248311+lavachemist@users.noreply.github.com>
+Subject: [PATCH] arm64: dts: qcom: eliza: all 186 TLMM pins in gpio-ranges
+
+The Eliza TLMM has 186 pins (pinctrl-eliza: ngpios = 186), the last one
+being UFS_RESET (185), but gpio-ranges maps only 184. The Retroid Pocket
+Duo's UFS host takes its reset from that pin, outside the mapped range.
+
+Same change as linux-next 9ad33b312eb1 ("arm64: dts: qcom: eliza:
+Correct number of TLMM pins in gpio-ranges"); drop this when the base
+has it.
+
+---
+--- a/arch/arm64/boot/dts/qcom/eliza.dtsi
++++ b/arch/arm64/boot/dts/qcom/eliza.dtsi
+@@ -3359,7 +3359,7 @@
+ 			interrupt-controller;
+ 			#interrupt-cells = <2>;
+ 
+-			gpio-ranges = <&tlmm 0 0 184>;
++			gpio-ranges = <&tlmm 0 0 186>;
+ 			wakeup-parent = <&pdc>;
+ 
+ 			qup_i2c0_data_clk: qup-i2c0-data-clk-state {

@@ -2,3 +2,7 @@
 #
 # SM8650 misc enhancements (Neil Armstrong, v2 2026-04-20): merged in 7.3.
 v2_20260420_neil_armstrong_arm64_qcom_sm8650_misc_enhancements.patch
+#
+# ROCKNIX mainline: 7.3.x stable renamed drivers/bluetooth/btusb.c to
+# btusb_main.c; retargeted copy in patches/0000 (same name).
+0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch  # btusb.c renamed in 7.3.x stable: patches/0000

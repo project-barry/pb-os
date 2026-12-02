@@ -65,13 +65,13 @@ struct SchedAttr {
     uint64_t sched_runtime, sched_deadline, sched_period;
     uint32_t sched_util_min, sched_util_max;
 };
-constexpr uint64_t SCHED_FLAG_KEEP_ALL = 0x08 | 0x10;
-constexpr uint64_t SCHED_FLAG_UTIL_CLAMP_MIN = 0x20;
+constexpr uint64_t UCLAMP_KEEP_ALL = 0x08 | 0x10;
+constexpr uint64_t UCLAMP_FLAG_MIN = 0x20;
 
 bool set_uclamp_min(pid_t tid, unsigned value) {
     SchedAttr attr{};
     attr.size = sizeof attr;
-    attr.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN;
+    attr.sched_flags = UCLAMP_KEEP_ALL | UCLAMP_FLAG_MIN;
     attr.sched_util_min = value;
     return syscall(SYS_sched_setattr, tid, &attr, 0) == 0;
 }

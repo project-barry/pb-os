@@ -73,7 +73,7 @@ run() {
   bwrap --bind "$R" / \
     --bind "$SRC" /src/gamescope \
     --bind "$(dirname "$BUILD")" /build-parent \
-    --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp \
+    --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /run --tmpfs /tmp \
     --ro-bind /etc/resolv.conf /etc/resolv.conf \
     --unshare-pid --die-with-parent --chdir /src/gamescope \
     --setenv PATH /usr/bin:/usr/local/bin \
@@ -91,7 +91,7 @@ run meson setup "/build-parent/${bname}" \
 log "ninja"
 run ninja -C "/build-parent/${bname}"
 [[ -x "$BUILD/src/gamescope" ]] || die "no gamescope binary"
-if strings "$BUILD/src/gamescope" | grep -q 'GLIBC_2\.4[0-9]'; then
-  die "gamescope links against a newer glibc than the Frame"
+if newer="$("$SCRIPT_DIR/needs-newer-glibc.sh" "$R" "$BUILD/src/gamescope")"; then
+  die "gamescope links against a newer glibc than the rootfs: $newer"
 fi
 log "OK: $BUILD/src/gamescope (data files for the image: $SRC)"

@@ -12,7 +12,8 @@ them from Linux needs hexagonrpcd to attach to the ADSP's sensors process
 - track msm/adsp/sensor_pd through PDR (qcom,fastrpc-adsp-sensors-pdr)
   and hold sensor calls while it restarts;
 - decode the downstream (legacy) FastRPC ioctls the stock clients use;
-- give the remote heap back to HLOS on teardown.
+- give the remote heap back to HLOS on teardown (in 7.3.x stable
+  itself now, see below).
 
 Port to Linux 7.2.8 of MaSi's SteamOS-ARM-SM8550 patch 1025 (adapted
 there from suckbluefrog's Batocera Qualcomm builds). Without the DT
@@ -22,6 +23,16 @@ the first ioctl.
 Rebased for Linux 7.3: 7.3 added FastRPC poll mode (kept next to
 legacy_ioctl) and already reads the session's reg earlier in
 fastrpc_cb_probe(); only the qcom,pd-type read is added there.
+
+Rebased for Linux 7.3.7: stable replaced the ADSP remote heap that
+fastrpc_init_create_static_process() allocated (cctx->remote_heap) with a
+reserved-memory region cached at probe (remote_heap_addr/size,
+audio_init_mem), assigned to the DSP VMs at probe and given back to HLOS
+in fastrpc_rpmsg_remove(). This patch's heap code only patched the old
+model (remote_heap_assigned, fastrpc_remote_heap_unassign() on the
+create-static error path and in remove), and stable now does that hand-back
+itself, so it is dropped. Session routing, sensors PDR and the legacy ioctls
+are unchanged.
 ---
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 index 7364931da..93f7d0601 100644
@@ -39,7 +50,6 @@ index 7364931da..93f7d0601 100644
  	help
  	  Provides a communication mechanism that allows for clients to
 diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
-index d4fac2cac..cc601c659 100644
 --- a/drivers/misc/fastrpc.c
 +++ b/drivers/misc/fastrpc.c
 @@ -20,9 +20,11 @@
@@ -54,7 +64,7 @@ index d4fac2cac..cc601c659 100644
  #include <linux/bits.h>
  #include <linux/bitops.h>
  #include <linux/compiler.h>
-@@ -127,6 +129,114 @@
+@@ -125,6 +127,114 @@
  #define USER_PD		(1)
  #define SENSORS_PD	(2)
  
@@ -169,7 +179,7 @@ index d4fac2cac..cc601c659 100644
  #define miscdev_to_fdevice(d) container_of(d, struct fastrpc_device, miscdev)
  
  /* Poll response number from remote processor for call completion */
-@@ -290,6 +400,7 @@ struct fastrpc_invoke_ctx {
+@@ -288,6 +398,7 @@ struct fastrpc_invoke_ctx {
  struct fastrpc_session_ctx {
  	struct device *dev;
  	int sid;
@@ -177,11 +187,9 @@ index d4fac2cac..cc601c659 100644
  	bool used;
  	bool valid;
  };
-@@ -318,7 +429,11 @@ struct fastrpc_channel_ctx {
+@@ -321,6 +432,9 @@ struct fastrpc_channel_ctx {
  	struct fastrpc_device *secure_fdevice;
  	struct fastrpc_device *fdevice;
- 	struct fastrpc_buf *remote_heap;
-+	bool remote_heap_assigned;
  	struct list_head invoke_interrupted_mmaps;
 +	struct pdr_handle *sensors_pdr;
 +	wait_queue_head_t sensors_pd_waitq;
@@ -189,7 +197,7 @@ index d4fac2cac..cc601c659 100644
  	bool secure;
  	bool unsigned_support;
  	bool poll_mode_supported;
-@@ -349,6 +464,7 @@ struct fastrpc_user {
+@@ -351,6 +465,7 @@ struct fastrpc_user {
  	bool is_secure_dev;
  	/* Flags poll mode state */
  	bool poll_mode;
@@ -197,7 +205,7 @@ index d4fac2cac..cc601c659 100644
  	/* Lock for lists */
  	spinlock_t lock;
  	/* lock for allocations */
-@@ -375,6 +491,8 @@ static inline u64 fastrpc_sid_offset(struct fastrpc_channel_ctx *cctx,
+@@ -377,6 +492,8 @@ static inline u64 fastrpc_sid_offset(struct fastrpc_channel_ctx *cctx,
  	return (u64)sctx->sid << cctx->soc_data->sid_pos;
  }
  
@@ -206,92 +214,7 @@ index d4fac2cac..cc601c659 100644
  static void fastrpc_free_map(struct kref *ref)
  {
  	struct fastrpc_map *map;
-@@ -1448,6 +1566,37 @@ static bool is_session_rejected(struct fastrpc_user *fl, bool unsigned_pd_reques
- 	return false;
- }
- 
-+static int fastrpc_remote_heap_unassign(struct fastrpc_channel_ctx *cctx,
-+					struct device *dev)
-+{
-+	struct qcom_scm_vmperm dst_perms;
-+	u64 src_perms = 0;
-+	u32 i;
-+	int err;
-+
-+	if (!cctx->remote_heap || !cctx->vmcount ||
-+	    !cctx->remote_heap_assigned)
-+		return 0;
-+
-+	for (i = 0; i < cctx->vmcount; i++)
-+		src_perms |= BIT(cctx->vmperms[i].vmid);
-+
-+	dst_perms.vmid = QCOM_SCM_VMID_HLOS;
-+	dst_perms.perm = QCOM_SCM_PERM_RWX;
-+
-+	err = qcom_scm_assign_mem(cctx->remote_heap->dma_addr,
-+				  (u64)cctx->remote_heap->size,
-+				  &src_perms, &dst_perms, 1);
-+	if (err)
-+		dev_err(dev,
-+			"Failed to return remote heap dma_addr %pad size 0x%llx to HLOS: %d\n",
-+			&cctx->remote_heap->dma_addr, cctx->remote_heap->size, err);
-+	else
-+		cctx->remote_heap_assigned = false;
-+
-+	return err;
-+}
-+
- static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
- 					      char __user *argp)
- {
-@@ -1456,7 +1605,6 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
- 	struct fastrpc_phy_page pages[1];
- 	char *name;
- 	int err;
--	bool scm_done = false;
- 	struct {
- 		int client_id;
- 		u32 namelen;
-@@ -1507,7 +1655,7 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
- 					fl->cctx->remote_heap->size, err);
- 				goto err_map;
- 			}
--			scm_done = true;
-+			fl->cctx->remote_heap_assigned = true;
- 			inbuf.pageslen = 1;
- 		}
- 	}
-@@ -1541,22 +1689,13 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
- 
- 	return 0;
- err_invoke:
--	if (fl->cctx->vmcount && scm_done) {
--		u64 src_perms = 0;
--		struct qcom_scm_vmperm dst_perms;
--		u32 i;
--
--		for (i = 0; i < fl->cctx->vmcount; i++)
--			src_perms |= BIT(fl->cctx->vmperms[i].vmid);
--
--		dst_perms.vmid = QCOM_SCM_VMID_HLOS;
--		dst_perms.perm = QCOM_SCM_PERM_RWX;
--		err = qcom_scm_assign_mem(fl->cctx->remote_heap->dma_addr,
--						(u64)fl->cctx->remote_heap->size,
--						&src_perms, &dst_perms, 1);
--		if (err)
--			dev_err(fl->sctx->dev, "Failed to assign memory dma_addr %pad size 0x%llx err %d\n",
--				&fl->cctx->remote_heap->dma_addr, fl->cctx->remote_heap->size, err);
-+	if (fl->cctx->vmcount) {
-+		int unassign_err;
-+
-+		unassign_err = fastrpc_remote_heap_unassign(fl->cctx,
-+							   fl->sctx->dev);
-+		if (unassign_err)
-+			goto err_name;
- 	}
- err_map:
- 	fastrpc_buf_free(fl->cctx->remote_heap);
-@@ -1685,8 +1824,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
+@@ -1672,8 +1789,7 @@ err:
  	return err;
  }
  
@@ -301,7 +224,7 @@ index d4fac2cac..cc601c659 100644
  {
  	struct fastrpc_channel_ctx *cctx = fl->cctx;
  	struct fastrpc_session_ctx *session = NULL;
-@@ -1694,18 +1832,62 @@ static struct fastrpc_session_ctx *fastrpc_session_alloc(
+@@ -1681,18 +1797,62 @@ static struct fastrpc_session_ctx *fastrpc_session_alloc(
  	int i;
  
  	spin_lock_irqsave(&cctx->lock, flags);
@@ -330,8 +253,8 @@ index d4fac2cac..cc601c659 100644
 +				session = &cctx->session[i];
 +				break;
 +			}
-+		}
-+	}
+ 		}
+ 	}
 +
 +	if (!session) {
 +		for (i = 0; i < cctx->sesscount; i++) {
@@ -340,8 +263,8 @@ index d4fac2cac..cc601c659 100644
 +				session = &cctx->session[i];
 +				break;
 +			}
- 		}
- 	}
++		}
++	}
 +
 +	/*
 +	 * Preserve the historical first-free behavior for DTs that only
@@ -372,7 +295,7 @@ index d4fac2cac..cc601c659 100644
  }
  
  static void fastrpc_session_free(struct fastrpc_channel_ctx *cctx,
-@@ -1713,11 +1895,122 @@ static void fastrpc_session_free(struct fastrpc_channel_ctx *cctx,
+@@ -1700,11 +1860,122 @@ static void fastrpc_session_free(struct fastrpc_channel_ctx *cctx,
  {
  	unsigned long flags;
  
@@ -495,7 +418,7 @@ index d4fac2cac..cc601c659 100644
  static int fastrpc_release_current_dsp_process(struct fastrpc_user *fl)
  {
  	struct fastrpc_invoke_args args[1];
-@@ -1740,7 +2033,8 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+@@ -1727,7 +1998,8 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
  	struct fastrpc_channel_ctx *cctx = fl->cctx;
  	unsigned long flags;
  
@@ -505,7 +428,7 @@ index d4fac2cac..cc601c659 100644
  
  	spin_lock_irqsave(&cctx->lock, flags);
  	list_del(&fl->user);
-@@ -1781,15 +2075,6 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
+@@ -1768,15 +2040,6 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
  	fl->cctx = cctx;
  	fl->is_secure_dev = fdevice->secure;
  
@@ -521,7 +444,7 @@ index d4fac2cac..cc601c659 100644
  	spin_lock_irqsave(&cctx->lock, flags);
  	list_add_tail(&fl->user, &cctx->users);
  	spin_unlock_irqrestore(&cctx->lock, flags);
-@@ -2304,6 +2589,207 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
+@@ -2274,6 +2537,207 @@ err_invoke:
  	return err;
  }
  
@@ -729,7 +652,7 @@ index d4fac2cac..cc601c659 100644
  static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
  				 unsigned long arg)
  {
-@@ -2311,6 +2797,30 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
+@@ -2281,6 +2745,30 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
  	char __user *argp = (char __user *)arg;
  	int err;
  
@@ -760,7 +683,7 @@ index d4fac2cac..cc601c659 100644
  	switch (cmd) {
  	case FASTRPC_IOCTL_INVOKE:
  		err = fastrpc_invoke(fl, argp);
-@@ -2399,6 +2909,8 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
+@@ -2369,6 +2857,8 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
  	if (cctx->domain_id == CDSP_DOMAIN_ID)
  		dma_bits = cctx->soc_data->dma_addr_bits_cdsp;
  
@@ -769,7 +692,7 @@ index d4fac2cac..cc601c659 100644
  	if (sessions > 0) {
  		struct fastrpc_session_ctx *dup_sess;
  
-@@ -2637,11 +3149,17 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+@@ -2634,11 +3124,17 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
  	INIT_LIST_HEAD(&data->users);
  	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
  	spin_lock_init(&data->lock);
@@ -787,7 +710,7 @@ index d4fac2cac..cc601c659 100644
  	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
  	if (err)
  		goto err_deregister_fdev;
-@@ -2649,6 +3167,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+@@ -2646,6 +3142,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
  	return 0;
  
  err_deregister_fdev:
@@ -795,18 +718,16 @@ index d4fac2cac..cc601c659 100644
  	if (data->fdevice)
  		misc_deregister(&data->fdevice->miscdev);
  	if (data->secure_fdevice)
-@@ -2677,6 +3196,10 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
- 	struct fastrpc_buf *buf, *b;
+@@ -2675,12 +3172,16 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
  	struct fastrpc_user *user;
  	unsigned long flags;
-+	int err;
-+
+ 
 +	pdr_handle_release(cctx->sensors_pdr);
 +	cctx->sensors_pdr = NULL;
- 
++
  	/* No invocations past this point */
  	spin_lock_irqsave(&cctx->lock, flags);
-@@ -2684,6 +3207,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
+ 	cctx->rpdev = NULL;
  	list_for_each_entry(user, &cctx->users, user)
  		fastrpc_notify_users(user);
  	spin_unlock_irqrestore(&cctx->lock, flags);
@@ -814,19 +735,3 @@ index d4fac2cac..cc601c659 100644
  
  	if (cctx->fdevice)
  		misc_deregister(&cctx->fdevice->miscdev);
-@@ -2694,8 +3218,13 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
- 	list_for_each_entry_safe(buf, b, &cctx->invoke_interrupted_mmaps, node)
- 		list_del(&buf->node);
- 
--	if (cctx->remote_heap)
--		fastrpc_buf_free(cctx->remote_heap);
-+	if (cctx->remote_heap) {
-+		err = fastrpc_remote_heap_unassign(cctx, &rpdev->dev);
-+		if (!err) {
-+			fastrpc_buf_free(cctx->remote_heap);
-+			cctx->remote_heap = NULL;
-+		}
-+	}
- 
- 	of_platform_depopulate(&rpdev->dev);
- 

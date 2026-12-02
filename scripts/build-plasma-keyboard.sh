@@ -26,7 +26,7 @@ if [[ ! -f "$SRC/CMakeLists.txt" ]]; then
 fi
 
 run_in_rootfs() {
-  bwrap --bind "$R" / --bind /tmp /tmp --dev /dev --proc /proc --tmpfs /run \
+  bwrap --bind "$R" / --bind /tmp /tmp --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /run \
     --unshare-pid --die-with-parent --chdir /tmp "$@"
 }
 rm -rf "$BUILD"
